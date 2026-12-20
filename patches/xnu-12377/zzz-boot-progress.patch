@@ -24,7 +24,6 @@ index 7febaca6..5bc65a1e 100644
  #endif
  
  	throttle_init();
- 	/*
 @@ -1017,7 +1019,9 @@ bsd_init(void)
  #endif
  
