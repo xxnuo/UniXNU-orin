@@ -40,7 +40,7 @@ patch_series = [
   "device:patches/xnu/series",
 ]
 archives = [
-  "build-software-aes-bindings.py",
+  "build-orin-aes-bindings.py",
   "build-libpthread-kernel.py",
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
