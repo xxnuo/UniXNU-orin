@@ -72,6 +72,7 @@ timeout = 2
 root_policies = "{tree}/build/tegra-nvme-storage/root-policies.bin"
 kernel_args = [
   "-v",
+  "-noprogress",
   "serial=3",
   "tegra-tcu=1",
   "timebase-hz=24000000",
