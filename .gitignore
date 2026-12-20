@@ -1,3 +1,5 @@
 .tmp/
 local.toml
 out/
+__pycache__/
+*.pyc

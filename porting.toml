@@ -1,0 +1,267 @@
+schema_version = 1
+
+[device]
+name = "orin"
+soc = "tegra234"
+os_profile = "macos-27.3-26C5035r"
+summary = "NVIDIA Jetson AGX Orin 64GB (p3737-0000+p3701-0005, tegra234) targeting macOS 27.3 (26C5035r) with native 16 KiB pages, EL2-to-EL1h handoff, TCU mailbox serial, and fenced p18 NVMe storage."
+
+[[area]]
+id = "configuration"
+status = "implemented"
+components = ["XnuPrelink"]
+paths = ["board.toml", "feeds.toml", "configs/orin_macos_defconfig", "patches/xnu/series", "patches/xnu-12377/zzz-boot-progress.patch"]
+inputs = [
+  "UniXNU-tegra234-common (tegra234 SoC profile, DTSI, XNU 12377.121.6 patches 0001-0007)",
+  "UniXNU profiles/os/macos-27.3-26C5035r (xnu ac9718fb1af618d5ce8678d0dc6e8a58f252216f, kernelcache_sha256 d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9)",
+]
+configuration = [
+  "schema_version = 2, soc = tegra234, os_profile = macos-27.3-26C5035r, arch.page_size = 16384",
+  "CONFIG_XNU_ARM64_16K_PAGES=y, CONFIG_XNU_NATIVE_CS_HASH_CACHE=n, CONFIG_XNU_NATIVE_UFS=n, CONFIG_XNU_SOURCE_STORAGE=y",
+  "CONFIG_XNU_OWNER_DATA_VOLUME_UUID=D47A2340-6400-4A78-9E00-0EA710640001",
+  "unique_chip_id = a428214f47572b52 (sha256('1422624327649')[:16])",
+]
+procedure = [
+  "uv run python /home/xxnuo/projects/UniXNU/unixnu defconfig orin_macos_defconfig -D ../UniXNU-orin --out ../UniXNU-orin/.tmp/out",
+  "uv run python /home/xxnuo/projects/UniXNU/unixnu status --json -D ../UniXNU-orin --out ../UniXNU-orin/.tmp/out",
+]
+findings = [
+  "device:patches/xnu/series replaces os:patches/xnu/series solely to drop the SM8550 bsd_init.c:778 XNU_SHENG_PMGR hunk from zzz-boot-progress.patch (170/170 clean apply on ac9718fb).",
+  "build-xnu-4k-baseline.sh does not forward XNU_SOURCE_STORAGE into KernelConfigTables.cpo_CFLAGS_ADD, so TegraSourceStorage personality is gated on -DXNU_TEGRA_NVME_STORAGE=1 via CONFIG_XNU_EXTRA_CFLAGS.",
+]
+completion = ["defconfig, status --json, dtc, and porting-record check pass with 177 resolved patches."]
+limits = ["feeds.toml references local ../UniXNU-tegra234-common until repositories are published."]
+next_action = ["Run Phase 2A XNU 16 KiB kernel build on ssh tm and verify prelink closure."]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "Format 2 board configuration targeting macos-27.3-26C5035r with 16 KiB pages and embedded RamBlock/VerifiedRoot." },
+]
+
+[[area]]
+id = "firmware"
+status = "device-verified"
+components = ["DarwinBoot"]
+paths = ["board.toml"]
+inputs = [
+  "NVIDIA 64-bit EDK2 UEFI (L4T R39.2.1), Boot0001 (Ubuntu NVMe), Boot000E (UniXNU on nvme0n1p17)",
+  "drivers/DarwinBoot branch jetson @ d4b3cca5047d83db271f70af5692232a48ee80bf",
+]
+configuration = [
+  "payload.loader = payload, payload.timeout = 2, payload.volume = UNIXNU",
+  "p17 (unixnu-boot, FAT32 UNIXNU, 1.0 GiB): PARTUUID c4abde0c-893c-4042-9289-3bf619195f8e",
+  "p18 (unixnu, 127.0 GiB, LBAs 710434816..976773119): PARTUUID 8a68aa56-2ea2-419a-b4be-a6eb77f737d9",
+  "BootOrder keeps Boot0001 first; BootNext 000E provides zero-risk single-shot return to Ubuntu.",
+]
+procedure = [
+  "Stage UniXNU.efi, unixnu.toml, DarwinBoot.efi, and payload files on nvme0n1p17.",
+  "Run efibootmgr -n 000E && reboot and capture /dev/ttyUSB0 at 115200 8N1.",
+]
+findings = [
+  "Orin UEFI enters at CurrentEL = 2 (SCTLR_EL2 = 0x30C5183D, HCR_EL2 = 0x88000000); DarwinBoot Entry.S drops EL2 to EL1h with PoC cache cleaning.",
+  "Phase 1 probe passed directly from p17 without touching p10 BOOTAA64.efi, p1 extlinux.conf, or mmcblk0.",
+]
+completion = ["EL2-to-EL1 handoff and PSCI reset back to Boot0001 verified on hardware."]
+limits = ["UEFI GOP reports PixelBltOnly (format=3, base=0x0); DarwinBoot proceeds headless."]
+next_action = ["Stage Phase 2A XNU payload on p17 and verify BootNext boot and return."]
+evidence = [
+  { kind = "device", reference = "board.toml", command = "efibootmgr -n 000E && reboot (capture /dev/ttyUSB0)", revision = "d4b3cca5047d83db271f70af5692232a48ee80bf", result = "ORIN-PROBE: PASS EL1 MMU-OFF PAC-OK TIMER-OK TCU-OK -> PSCI_RESET; auto-returned to Boot0001." },
+]
+
+[[area]]
+id = "cpu"
+status = "implemented"
+components = ["ArmDTPlatform", "ArmCpu"]
+paths = ["dts/orin.dts", "configs/orin_macos_defconfig"]
+inputs = [
+  "12x ARM Cortex-A78AE r0p1 (MIDR_EL1 = 0x410fd421), 3 DSU clusters (Aff2=0..2), CNTFRQ_EL0 = 31250000 Hz",
+  "GICv3 GICD 0x0f400000 (0x10000), GICR 0x0f440000 (0x200000, stride 0x20000), PSCI smc",
+  "Live ID_AA64ISAR0=0x10100010211120, ID_AA64ISAR1=0x1200031 (APA=3, GPA=1, JSCVT=0, FRINTTS=0), ID_AA64ISAR2=0x0",
+]
+configuration = [
+  "kernel_args include smp=1, timebase-hz=24000000, acm_fastsim=1, aks=1, aks-data-identity=2",
+  "tegra234 patch 0001 (EL2->EL1 reset), 0002 (QARMA5/3 PAC), 0003 (SHA3/FJCVTZS/FRINTTS), 0005 (MAX_CPU_CLUSTERS=4)",
+]
+procedure = [
+  "Compile dts/orin.dts with dtc -i ../UniXNU-tegra234-common/dts and validate ADT via devicetree.generate().",
+]
+findings = [
+  "ArmCpu::mapGic() requires exact 11-byte 'arm,gic-v3' compatible string under /arm-io/intc.",
+  "Live hardware confirmed QARMA5 PAC (APA=3, GPA=1) and absent FEAT_JSCVT/FEAT_FRINTTS/FEAT_SHA3.",
+]
+completion = ["All 12 CPU cores (cpu0..cpu11) online with GICv3 timer and IPIs in Phase 2A."]
+limits = ["12-core SMP under XNU not yet booted on hardware."]
+next_action = ["Capture Phase 2A boot log confirming cpu0..cpu11 SMP bring-up."]
+evidence = [
+  { kind = "device", reference = "dts/orin.dts", command = "ORIN-PROBE Phase 1 telemetry capture", revision = "d4b3cca5047d83db271f70af5692232a48ee80bf", result = "EL1, PAC-OK (APA=3/GPA=1), TIMER-OK, and ID_AA64MMFR0_EL1=0x101125 (TGran16=1) confirmed." },
+]
+
+[[area]]
+id = "memory"
+status = "implemented"
+components = []
+paths = ["dts/orin.dts", "board.toml"]
+inputs = [
+  "Phase 1 coalesced conv-ram: 0x91004000+0x6EFDC000, 0x100000000+0xF14E4F000",
+  "Live ID_AA64MMFR0_EL1 = 0x101125 (PARange=5, TGran4=0, TGran16=1)",
+]
+configuration = [
+  "dts/orin.dts /memory@100000000 = <0x1 0x00000000 0xf 0x00000000> (60 GiB aligned subset)",
+  "owned_memory_floor = 0x100000000, owned_memory_size = 0x400000000 (16 GiB), 64 excluded slots, 64 outside slots, memory-outside=0",
+]
+procedure = [
+  "Validate single contiguous /memory node and ADT darwinboot-memory-{floor,size,excluded,outside} properties.",
+]
+findings = [
+  "framebuffer@10,35e00000 (0x1035e00000 size 0x870000) and vpr-carveout (0x1049800000 size 0x36800000) sit above 0x1000000000.",
+]
+completion = ["XNU boots cleanly with native 16 KiB page tables over the 16 GiB owned window."]
+limits = ["memory-outside=0 keeps outside bank adoption disabled for initial bring-up."]
+next_action = ["Confirm 16 KiB MMU enable and pmap init on Phase 2A boot."]
+evidence = [
+  { kind = "source", reference = "dts/orin.dts", result = "60 GiB contiguous /memory node matches live conv-ram below all high carveouts." },
+]
+
+[[area]]
+id = "storage"
+status = "implemented"
+components = ["RamBlock", "VerifiedRoot", "SoftwareAES"]
+paths = ["board.toml", "scripts/build-orin-nvme-storage.py", "configs/orin_macos_defconfig"]
+inputs = [
+  "WD Blue SN580 500GB NVMe (0004:01:00.0, 15b7:5041, BAR0 0x2428000000..0x2428003fff)",
+  "SMMU-500 smmu_niso0 (0x12000000, iommu-map <0 4 0x13 0x1000>, mask <0> -> single StreamID 0x13)",
+  "Sibling repo UniXNU-tegra234-nvme (libTegraNvmeStorage.a)",
+]
+configuration = [
+  "userdata p18 LBAs 710434816..976773119 (512B sectors, 127.0 GiB), PARTUUID 8a68aa56-2ea2-419a-b4be-a6eb77f737d9",
+  "kernel.embedded_components maps RamBlock and VerifiedRoot to build-orin-nvme-storage.py",
+  "CONFIG_XNU_EXTRA_LD_ARCHIVES force-loads libTegraNvmeStorage.a; kernel_args set native-ufs-root=1 tegra-nvme-smmu-bypass=1",
+]
+procedure = [
+  "Build libTegraNvmeStorage.a via build-orin-nvme-storage.py and link into XNU kernel.",
+]
+findings = [
+  "Live Ubuntu DT confirmed PCIe C4 uses single StreamID 0x13 with 0 preserved boot mappings.",
+  "OS (10.625 GiB) + SystemOS (2.312 GiB) + App (0.051 GiB) = 12.988 GiB, leaving ~114 GiB headroom inside p18.",
+]
+completion = ["Phase 2A NVMe Identify + GPT fence pass; Phase 3 SHNGROOT + VerifiedRoot APFS root mount passes."]
+limits = ["Not yet linked against live XNU SDK or booted on Orin hardware."]
+next_action = ["Build Phase 2A/3 kernel on ssh tm and verify NVMe probe and APFS mount."]
+evidence = [
+  { kind = "source", reference = "scripts/build-orin-nvme-storage.py", result = "Wrapper delegates RamBlock/VerifiedRoot build to UniXNU-tegra234-nvme." },
+]
+
+[[area]]
+id = "display"
+status = "planned"
+components = ["GopFramebuffer"]
+paths = ["board.toml", "configs/orin_macos_defconfig"]
+inputs = ["UEFI GOP format=3 PixelBltOnly (1920x1080, ppsl=2048, base=0x0); DT simple-framebuffer at 0x1035e00000 (size 0x870000, stride 8192, x8r8g8b8)."]
+configuration = ["CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n during Phase 2A/3 headless serial bring-up."]
+procedure = ["Re-enable GopFramebuffer after prelinked kernel and storage mount succeed."]
+findings = ["Live GOP returns PixelBltOnly with base=0x0, while /chosen/framebuffer describes 0x1035e00000 x8r8g8b8."]
+completion = ["Display scanout wired to physical DP framebuffer once Phase 3 succeeds."]
+limits = ["Deferred until Phase 4; no vc-text or GOP scanout in Phase 2A/3."]
+next_action = ["Validate DP-1 framebuffer mapping after Phase 3 APFS root mount."]
+
+[[area]]
+id = "input"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["Tegra234 xHCI host (usb@3610000) planned for Phase 4."]
+configuration = ["Not enabled for Phase 2A/3 headless bring-up."]
+procedure = ["Enable xHCI + IOUSBHostHIDDevice in Phase 4."]
+findings = ["No input device required for serial-driven Phase 2A/3 verification."]
+completion = ["USB keyboard/mouse operational in macOS desktop."]
+limits = ["Deferred to Phase 4."]
+next_action = ["Plan Tegra XUSB glue after Phase 3."]
+
+[[area]]
+id = "gpu"
+status = "not-applicable"
+components = []
+paths = ["configs/orin_macos_defconfig"]
+inputs = ["No bare-metal Ampere GA10B kernel driver; CONFIG_XNU_NATIVE_ADRENO=n, payload.runtime.gpu_addon=false."]
+configuration = ["Software Metal (XnuCpuMetal.bundle) planned separately for Phase 4 userspace."]
+procedure = ["Keep Adreno components excluded."]
+findings = ["macOS 27.3 brings up headless without GPU acceleration."]
+completion = ["N/A for bare-metal kernel GPU area."]
+limits = ["No hardware 3D acceleration in bare-metal UniXNU."]
+next_action = ["Evaluate XnuCpuMetal.bundle integration in Phase 4."]
+
+[[area]]
+id = "network"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["PCIe RTL8125 2.5GbE (0001:01:00.0) and USB networking options."]
+configuration = ["Not enabled in Phase 2A/3."]
+procedure = ["Implement IOEthernetController or USB Ethernet in Phase 4."]
+findings = ["Serial TCU console covers all Phase 2A/3 observability."]
+completion = ["Ethernet interface up in macOS."]
+limits = ["Deferred to Phase 4."]
+next_action = ["Add network driver after Phase 3 root mount."]
+
+[[area]]
+id = "audio"
+status = "planned"
+components = []
+paths = ["board.toml"]
+inputs = ["Tegra234 audio / USB audio deferred."]
+configuration = ["Not enabled in Phase 2A/3."]
+procedure = ["Deferred to Phase 4+."]
+findings = ["Not needed for Phase 2A/3 bring-up."]
+completion = ["Audio output working in desktop phase."]
+limits = ["Deferred."]
+next_action = ["Revisit after Phase 4 desktop."]
+
+[[area]]
+id = "power"
+status = "implemented"
+components = ["AppleKeyStoreState"]
+paths = ["board.toml"]
+inputs = ["TF-A PSCI smc conduit (SYSTEM_RESET 0x84000009); vmm-present=1 for AMFI without ApplePMGR."]
+configuration = [
+  "[adt.defaults.u32] vmm-present = 1 satisfies payload.py check_native_root() without sheng_pmgr_run().",
+  "kernel_args carry orin-autoreset=90 (owned by TegraSourceStorage) and acm_fastsim=1.",
+  "tegra234 patch 0006 installs PSCI SYSTEM_RESET fallback in kdp_machine_reboot_type() and IOPlatformExpert::haltRestart().",
+]
+procedure = ["Verify unattended panic and 90 s timeout both return Orin cleanly to Boot0001."]
+findings = ["ArmDTPlatform/ArmCpu leave PE_halt_restart NULL, so patch 0006 is required to avoid spinning in halt_all_cpus()."]
+completion = ["Clean PSCI reset on both panic and autoreset timeout on hardware."]
+limits = ["Runtime sleep/suspend disabled."]
+next_action = ["Confirm automatic return to Ubuntu Boot0001 in Phase 2A."]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "vmm-present=1 and orin-autoreset=90 configured alongside tegra234 patch 0006." },
+]
+
+[[area]]
+id = "packaging"
+status = "implemented"
+components = []
+paths = ["board.toml", "proprietary-files.txt", "package/README.md"]
+inputs = ["UniversalMac_27.3_26C5035r_Restore.ipsw cached on ssh tm build host (no blobs committed)."]
+configuration = ["[payload] size_mib=256, root_policies={tree}/build/tegra-nvme-storage/root-policies.bin, data_gib=100, trust_components=[StaticTrustCache, Cryptex1,SystemTrustCache, Cryptex1,AppTrustCache]."]
+procedure = ["Build kernel/vroot/userdata on ssh tm and stage EFI artifacts onto nvme0n1p17."]
+findings = ["Total root DMGs (12.988 GiB) fit comfortably inside 127.0 GiB p18 alongside 100 GiB Data volume."]
+completion = ["Phase 2A EFI bundle and Phase 3 userdata-root.img generated and staged."]
+limits = ["No sudo on ssh tm; pre-bound Data UUID avoids requiring data.dbr during kernel builds."]
+next_action = ["Stage Phase 2A artifacts from ssh tm onto p17."]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "Payload, runtime, and userdata p18 geometry configured for macOS 27.3." },
+]
+
+[[area]]
+id = "diagnostics"
+status = "device-verified"
+components = []
+paths = ["board.toml"]
+inputs = ["Tegra234 TCU HSP mailbox TX 0x0c168000 / RX 0x03c10000 bridged to /dev/ttyUSB0 (115200 8N1)."]
+configuration = ["kernel_args include -v serial=3 tegra-tcu=1 (tegra234 patch 0004)."]
+procedure = ["Capture /dev/ttyUSB0 during BootNext runs."]
+findings = ["Bidirectional TCU serial output verified during Phase 1 ORIN-PROBE."]
+completion = ["XNU early kprintf/IOLog and panic backtraces captured over /dev/ttyUSB0."]
+limits = ["No hardware JTAG/KDP attached; rely on TCU serial + automatic PSCI reset."]
+next_action = ["Capture Phase 2A and Phase 3 boot logs over /dev/ttyUSB0."]
+evidence = [
+  { kind = "device", reference = "board.toml", command = "Phase 1 /dev/ttyUSB0 capture", revision = "d4b3cca5047d83db271f70af5692232a48ee80bf", result = "TCU-OK confirmed over /dev/ttyUSB0 at 115200 8N1." },
+]

@@ -9,9 +9,8 @@ description = "NVIDIA Jetson AGX Orin 64GB Developer Kit (p3737-0000+p3701-0005)
 kit = "orin"
 
 [arch]
-# Cortex-A78AE supports 4 KiB and 64 KiB granules; keep 4 KiB unless live
-# ID_AA64MMFR0_EL1.TGran16 telemetry confirms 16 KiB support.
-page_size = 4096
+# Live Phase 1 telemetry: ID_AA64MMFR0_EL1 = 0x101125 (PARange=5, TGran4=0, TGran16=1).
+page_size = 16384
 
 [components]
 include = [
@@ -45,15 +44,21 @@ archives = [
   "build-libpthread-kernel.py",
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
+  "build-orin-nvme-storage.py",
 ]
+
+[kernel.embedded_components]
+RamBlock = "build-orin-nvme-storage.py"
+VerifiedRoot = "build-orin-nvme-storage.py"
 
 [device_tree]
 source = "device:dts/orin.dts"
 include_dirs = ["soc:dts"]
 
 [userdata]
-# Planned NVMe GPT partition p18 ("unixnu", 127.0 GiB on 512B logical blocks).
-# Exact PARTUUIDs pending live Phase 1 partitioning telemetry from orin-hw.
+# Verified Phase 1 NVMe GPT partition p18 ("unixnu", 127.0 GiB on 512B logical blocks).
+# p17 ("unixnu-boot") PARTUUID: c4abde0c-893c-4042-9289-3bf619195f8e
+# p18 ("unixnu")      PARTUUID: 8a68aa56-2ea2-419a-b4be-a6eb77f737d9
 first_lba = 710434816
 last_lba = 976773119
 lba_bytes = 512
@@ -64,13 +69,17 @@ size_mib = 256
 loader = "payload"
 title = "UniXNU (macOS 27.3 - Orin)"
 timeout = 2
+root_policies = "{tree}/build/tegra-nvme-storage/root-policies.bin"
 kernel_args = [
   "-v",
   "serial=3",
   "tegra-tcu=1",
-  "vc-text=1",
   "timebase-hz=24000000",
   "smp=1",
+  "memory-outside=0",
+  "native-ufs-root=1",
+  "tegra-nvme-smmu-bypass=1",
+  "orin-autoreset=90",
   "acm_fastsim=1",
   "aks=1",
   "aks-data-identity=2",
@@ -94,14 +103,16 @@ trust_components = [
 
 [payload.adt]
 chip_id = "6050"
-owned_memory_size = "0x200000000"
+owned_memory_floor = "0x100000000"
+owned_memory_size = "0x400000000"
 owned_memory_excluded_ranges = 64
-owned_memory_outside_ranges = 8
+owned_memory_outside_ranges = 64
 loader_inputs = true
 unique_chip_id = "required"
-# Parameterized pending live UEFI GetMemoryMap() conv-ram / GOP telemetry:
-# owned_memory_floor = "0x100000000"
-# owned_memory_outside_reserved = []
+
+# Satisfies payload.py check_native_root() and macOS 27.3 AMFI without ApplePMGR.
+[adt.defaults.u32]
+vmm-present = 1
 
 [package]
 unixnu = "../UniXNU"

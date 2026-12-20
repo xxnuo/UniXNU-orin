@@ -9,19 +9,15 @@
 
 	// UniXNU scripts/unixnu/devicetree.py requires exactly one enabled /memory
 	// node with a single contiguous (base, size) range for ADT handoff.
-	// Using the verified main high-memory contiguous run 0x100000000..0x83308bfff
-	// (~28.8 GiB) from L4T /proc/iomem. Parameterized pending live UEFI
-	// GetMemoryMap() conv-ram telemetry from orin-hw.
-	//
-	// Full 64 GiB Orin DRAM layout reference (do not enable multiple ranges here):
-	//   low bank:       0x0080000000..0x00fffdffff (~2 GiB; 0xffbe0000..0xffffffff reserved)
-	//   main bank:      0x0100000000..0x087fffffff (30 GiB; 0x83308c000..0x87fffffff reserved)
-	//   upper bank:     0x1000000000..0x103fffffff (plus higher carveout regions)
-	//   linux,cma:      0x0fe6e00000..0x1006dfffff (carveout)
-	//   framebuffer:    0x1035e00000 (GOP/carveout, exact size pending orin-hw)
-	//   vpr-carveout:   0x1049800000..0x107fffffff (carveout)
+	// 60 GiB aligned subset of live Phase 1 UEFI conv-ram:
+	//   0x0091004000 + 0x006efdc000 (low bank, outside this node)
+	//   0x0100000000 + 0x0f14e4f000 (main bank; 0x100000000..0x1000000000 = 60 GiB)
+	// Carveouts verified by orin-hw (#22) sit above 0x1000000000:
+	//   framebuffer@10,35e00000: 0x1035e00000 size 0x00870000 (simple-framebuffer 1920x1080 x8r8g8b8 stride 8192)
+	//   vpr-carveout:            0x1049800000 size 0x36800000
+	//   PCIe C4 NVMe (0004:01:00.0, pcie@14160000): iommu-map <0 4 0x13 0x1000>, mask <0> -> single SID 0x13
 	memory@100000000 {
 		device_type = "memory";
-		reg = <0x1 0x00000000 0x7 0x3308c000>;
+		reg = <0x1 0x00000000 0xf 0x00000000>;
 	};
 };
