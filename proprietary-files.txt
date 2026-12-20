@@ -1,0 +1,2 @@
+# No proprietary firmware blobs are committed to this repository.
+# macOS 27.3 (26C5035r) IPSW components are fetched externally via unixnu ipsw.

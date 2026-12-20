@@ -1,0 +1,9 @@
+# Copy to local.toml (ignored by Git) to override local source directories.
+[[source]]
+kind = "soc"
+name = "tegra234"
+local = "../UniXNU-tegra234-common"
+
+[local]
+drivers = "~/projects/drivers"
+kits = "~/projects/kits"

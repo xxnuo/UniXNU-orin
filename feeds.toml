@@ -1,0 +1,5 @@
+[[source]]
+name = "tegra234"
+kind = "soc"
+# Local sibling checkout during bring-up; replace with git + 40-char commit once published.
+local = "../UniXNU-tegra234-common"
