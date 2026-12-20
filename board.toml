@@ -76,6 +76,7 @@ kernel_args = [
   "tegra-tcu=1",
   "timebase-hz=24000000",
   "smp=1",
+  "window-auto=0",
   "memory-outside=0",
   "native-ufs-root=1",
   "tegra-nvme-smmu-bypass=1",
@@ -104,7 +105,7 @@ trust_components = [
 [payload.adt]
 chip_id = "6050"
 owned_memory_floor = "0x100000000"
-owned_memory_size = "0x400000000"
+owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 loader_inputs = true
