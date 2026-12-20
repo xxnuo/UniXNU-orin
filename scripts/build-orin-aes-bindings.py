@@ -47,26 +47,22 @@ BINDINGS_26C5035R = {
 }
 
 
-def render_assembly():
-    lines = []
-    text_started = False
+def render_assemblies():
+    targets = []
+    stubs = ['.section __TEXT_EXEC,__text,regular,pure_instructions\n']
     for name, addr in sorted(BINDINGS_26C5035R.items()):
         if name.endswith('10gMetaClassE'):
-            lines.append(f'.globl {name}\n.set {name}, {addr:#x}\n')
+            targets.append(f'.globl {name}\n.set {name}, {addr:#x}\n')
             continue
-        if not text_started:
-            lines.append('.section __TEXT_EXEC,__text,regular,pure_instructions\n')
-            text_started = True
-        lines.append(
+        targets.append(f'.globl {name}.original\n.set {name}.original, {addr:#x}\n')
+        stubs.append(
             f'.globl {name}\n'
-            f'.globl {name}.original\n'
-            f'.set {name}.original, {addr:#x}\n'
             '.p2align 2\n'
             f'{name}:\n'
             '\tbti c\n'
             f'\tb {name}.original\n'
         )
-    return ''.join(lines)
+    return ''.join(targets), ''.join(stubs)
 
 
 def main():
@@ -75,9 +71,10 @@ def main():
     parser.add_argument('--print-asm', action='store_true', help='Print generated assembly and exit')
     args = parser.parse_args()
 
-    asm = render_assembly()
+    targets_asm, stubs_asm = render_assemblies()
     if args.print_asm:
-        sys.stdout.write(asm)
+        sys.stdout.write('# --- original-targets.S ---\n' + targets_asm)
+        sys.stdout.write('# --- original-stubs.S ---\n' + stubs_asm)
         return
 
     out = args.objects_dir
@@ -85,16 +82,20 @@ def main():
     native_obj = out / 'NativeAES.o'
     if not native_obj.is_file():
         raise SystemExit(f'build-orin-aes-bindings.py: missing {native_obj}')
-    source = out / 'original-bindings.S'
-    obj = out / 'original-bindings.o'
-    source.write_text(asm)
-    subprocess.run(
-        ['xcrun', 'clang', '-target', TRIPLE, '-Werror', '-Wno-incompatible-sysroot', '-c', source, '-o', obj],
-        check=True,
-    )
+    targets_src = out / 'original-targets.S'
+    stubs_src = out / 'original-stubs.S'
+    targets_obj = out / 'original-targets.o'
+    stubs_obj = out / 'original-stubs.o'
+    targets_src.write_text(targets_asm)
+    stubs_src.write_text(stubs_asm)
+    for src, obj in ((targets_src, targets_obj), (stubs_src, stubs_obj)):
+        subprocess.run(
+            ['xcrun', 'clang', '-target', TRIPLE, '-Werror', '-Wno-incompatible-sysroot', '-c', src, '-o', obj],
+            check=True,
+        )
     archive = out / 'libSoftwareAES.a'
     archive.unlink(missing_ok=True)
-    subprocess.run(['xcrun', 'ar', 'rcs', archive, native_obj, obj], check=True)
+    subprocess.run(['xcrun', 'ar', 'rcs', archive, native_obj, stubs_obj, targets_obj], check=True)
     print(f'PASS: {len(BINDINGS_26C5035R)} Orin macOS 27.3 (26C5035r) IOAESAccelerator bindings')
 
 
