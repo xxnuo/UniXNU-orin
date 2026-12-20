@@ -48,10 +48,25 @@ BINDINGS_26C5035R = {
 
 
 def render_assembly():
-    return ''.join(
-        f'.globl {name}\n.set {name}, {addr:#x}\n'
-        for name, addr in sorted(BINDINGS_26C5035R.items())
-    )
+    lines = []
+    text_started = False
+    for name, addr in sorted(BINDINGS_26C5035R.items()):
+        if name.endswith('10gMetaClassE'):
+            lines.append(f'.globl {name}\n.set {name}, {addr:#x}\n')
+            continue
+        if not text_started:
+            lines.append('.section __TEXT_EXEC,__text,regular,pure_instructions\n')
+            text_started = True
+        lines.append(
+            f'.globl {name}\n'
+            f'.globl {name}.original\n'
+            f'.set {name}.original, {addr:#x}\n'
+            '.p2align 2\n'
+            f'{name}:\n'
+            '\tbti c\n'
+            f'\tb {name}.original\n'
+        )
+    return ''.join(lines)
 
 
 def main():
