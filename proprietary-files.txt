@@ -1,2 +1,26 @@
 # No proprietary firmware blobs are committed to this repository.
 # macOS 27.3 (26C5035r) IPSW components are fetched externally via unixnu ipsw.
+#
+# NVIDIA Jetson AGX Orin (GA10B / Ampere) firmware inventory (read-only metadata
+# from package nvidia-l4t-firmware on Ubuntu /lib/firmware/nvidia/ga10b/).
+# Format: path|size_bytes|sha256
+#
+# Package: nvidia-l4t-firmware
+# Source root: /lib/firmware/nvidia/ga10b/
+-nvidia/ga10b/acr-gsp.data.encrypt.bin.prod|9472|e5cd6c6af29929e2944c3a63e4074b6c94d5c2345103566253450d6fa0cb2492
+-nvidia/ga10b/acr-gsp.manifest.encrypt.bin.out.bin.prod|2048|03f3ecc6c1fa2be3a1f5c1ca4d13442a17c9f69958eb3fba492990626dee2320
+-nvidia/ga10b/acr-gsp.text.encrypt.bin.prod|28672|ceeae9ec72ef80f24c70473f9fff02588d1ab56a30d18b688469c331370ce12a
+-nvidia/ga10b/fecs_encrypt_prod.bin|272|3563273bb0bd12968caecdf8023c9ff2fb89404791d05019e9e668c10b327ef6
+-nvidia/ga10b/fecs_pkc_sig_encrypt.bin|2248|188f30f59c9db0e9bbec53aa0efe3ad7bea6599c58f87c2b9f28bdf3ff2566a8
+-nvidia/ga10b/gpccs_encrypt_prod.bin|272|c3e421e145c2d69fde189dd290bd9ea8b4c55c12a339a05c2bc648f2a6e4b9dd
+-nvidia/ga10b/gpccs_pkc_sig_encrypt.bin|2248|01b013b60f4dcb5458ac2bd8cd8d87d9d736973b954c10175d69cf94353172ee
+-nvidia/ga10b/gpmu_ucode_next_prod_desc.bin|92|29de99f5b226212969e5d107a742a533182d7e817e4828b0a0d43921e96bc379
+-nvidia/ga10b/gpmu_ucode_next_prod_image.bin|172032|0c51ffb1caf917b668fa4e8eb99726ecdb4b3ec4c053a889c13dd840acb0a88c
+-nvidia/ga10b/NETA_img_prod_encrypted.bin|142960|0862e31902a19434043ff2c9c9f900c23cb43279d58d9edfe11710a8b5ab3866
+-nvidia/ga10b/NETB_img_prod_encrypted.bin|142960|0862e31902a19434043ff2c9c9f900c23cb43279d58d9edfe11710a8b5ab3866
+-nvidia/ga10b/NETC_img_prod_encrypted.bin|134000|9eeafd5ca9364bc84ba9982e53e9277b96dda1ed66e630334491f4e9bc45a340
+-nvidia/ga10b/NETD_img_prod_encrypted.bin|142960|0862e31902a19434043ff2c9c9f900c23cb43279d58d9edfe11710a8b5ab3866
+-nvidia/ga10b/pmu_pkc_prod_sig.bin|2248|720e684a6b86cc9e04ac3abdf372c2a40068fa4630a6a8436746ddfedb3e17b4
+-nvidia/ga10b/safety-scheduler.data.encrypt.bin.prod|3072|9da69da91da80b2b4e634bd39703d7f28e93c7959a9ab99ea2e24ca57b28a0a4
+-nvidia/ga10b/safety-scheduler.manifest.encrypt.bin.out.bin.prod|2048|93b9f23f70782b052f37adaa50c37d8f53be7a43e729e4be91bee073a55fbaa6
+-nvidia/ga10b/safety-scheduler.text.encrypt.bin.prod|13824|4e42e5c5a30b8af8900ef49ad557e5cbdc8bff087f2945c47d0f9c790fec0fc1

@@ -14,6 +14,7 @@ os:patches/xnu-12377/macos-darwin26-kpi.patch
 os:patches/xnu-12377/macos-owner-data-firmlinks.patch
 os:patches/xnu-12377/macos-shared-region-size.patch
 os:patches/xnu-12377/macos-verbose-text-console.patch
+soc:patches/xnu-12377/0012-console-mutable-ops-index.patch
 os:patches/xnu-12377/macos-user-address-space.patch
 os:patches/xnu-12377/macos-union-one-volume.patch
 os:patches/xnu-12377/macos-union-shutdown.patch

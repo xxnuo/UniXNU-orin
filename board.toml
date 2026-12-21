@@ -44,14 +44,15 @@ archives = [
   "build-libpthread-kernel.py",
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
-  "build-arm-driver.py AppleKeyStoreState",
   "build-orin-nvme-storage.py",
-  "build-orin-desktop-drivers.py",
+  "build-orin-board-services.py",
+  "build-gop-legacy-display-27.py",
 ]
 
 [kernel.embedded_components]
 RamBlock = "build-orin-nvme-storage.py"
 VerifiedRoot = "build-orin-nvme-storage.py"
+AppleKeyStoreState = "build-orin-board-services.py"
 
 [device_tree]
 source = "device:dts/orin.dts"
@@ -86,15 +87,35 @@ kernel_args = [
   "apfs-boot-shim=1",
   "exec-log=1",
   "gpu-addon=1",
-  "allow-lvp-jit=1",
   "tegra-nvme-smmu-bypass=1",
   "tegra-data-persist=2",
   "orin-autoreset=150",
   "sched_preemption_disable_debug_mode=0",
   "interrupt-masked-debug-mode=0",
   "acm_fastsim=1",
+  "offline-mobile-graphics-load=1",
+  "offline-mobile-graphics-client=1",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-cpu-present=1",
+  "offline-key-events=1",
+  "fb-half=2",
+  "vsync=60",
+  "ethernet=1",
+  "disable-watchdogd=1",
   "aks=1",
   "aks-data-identity=2",
+]
+
+# Signed-text fixup (26C5035r QuartzCore IOMFBDisplay::framebuffer_pixel_format):
+# keep 8-bit BGRA instead of 'RGhA' while CADeviceIsVirtualized (vmm-present) is set.
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
 ]
 
 [payload.install]
