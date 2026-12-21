@@ -38,14 +38,6 @@ volatile int native_keystore_load_status = -1;
 volatile uint64_t native_keystore_service;
 volatile uint32_t native_keystore_class_size;
 
-void native_keyevents_open_refused(void) {
-    const uint32_t count = __atomic_add_fetch(&native_keyevents_refused_opens, 1u, __ATOMIC_RELAXED);
-    if (count == 1u) {
-        kprintf("OrinKeyStore: AppleKeyStore open refused (aks=%u)\n",
-                native_aks_state_enabled() ? 1u : 0u);
-    }
-}
-
 bool native_aks_state_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -53,6 +45,14 @@ bool native_aks_state_enabled(void) {
         cached = PE_parse_boot_argn("aks", &value, sizeof(value)) && value == 1u;
     }
     return cached == 1;
+}
+
+void native_keyevents_open_refused(void) {
+    const uint32_t count = __atomic_add_fetch(&native_keyevents_refused_opens, 1u, __ATOMIC_RELAXED);
+    if (count == 1u) {
+        kprintf("OrinKeyStore: AppleKeyStore open refused (aks=%u)\n",
+                native_aks_state_enabled() ? 1u : 0u);
+    }
 }
 
 uint32_t native_aks_lock_state(void) {
