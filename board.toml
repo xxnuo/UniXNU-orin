@@ -125,6 +125,10 @@ unique_chip_id = "required"
 [adt.defaults.u32]
 vmm-present = 1
 
+# Orin has no Apple CTRR; ml_unsafe_kernel_text_init() asserts without this /chosen property.
+[adt.chosen.u32]
+kernel-ctrr-to-be-enabled = 0
+
 [package]
 unixnu = "../UniXNU"
 
