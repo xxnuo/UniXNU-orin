@@ -44,6 +44,7 @@ archives = [
   "build-libpthread-kernel.py",
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",
+  "build-arm-driver.py AppleKeyStoreState",
   "build-orin-nvme-storage.py",
 ]
 
@@ -82,6 +83,7 @@ kernel_args = [
   "memory-outside=0",
   "native-ufs-root=1",
   "apfs-boot-shim=1",
+  "exec-log=1",
   "tegra-nvme-smmu-bypass=1",
   "tegra-data-persist=2",
   "orin-autoreset=90",
@@ -125,6 +127,8 @@ unique_chip_id = "required"
 # Satisfies payload.py check_native_root() and macOS 27.3 AMFI without ApplePMGR.
 [adt.defaults.u32]
 vmm-present = 1
+"kern.maxvnodes" = 99328
+sleep-disabled = 1
 
 # Orin has no Apple CTRR; ml_unsafe_kernel_text_init() asserts without this /chosen property.
 [adt.chosen.u32]
