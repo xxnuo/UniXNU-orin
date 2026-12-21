@@ -16,8 +16,12 @@
 	//   framebuffer@10,35e00000: 0x1035e00000 size 0x00870000 (simple-framebuffer 1920x1080 x8r8g8b8 stride 8192)
 	//   vpr-carveout:            0x1049800000 size 0x36800000
 	//   PCIe C4 NVMe (0004:01:00.0, pcie@14160000): iommu-map <0 4 0x13 0x1000>, mask <0> -> single SID 0x13
-	memory@100000000 {
+	// Span 0x80000000..0x1100000000 so _wimg_to_pte(VM_WIMG_WCOMB) maps the
+	// Orin DisplayPort simple-framebuffer (0x1035e00000 size 0x870000) as
+	// Normal-NC (0x44) instead of Device-GRE (0x0c). DarwinBoot's owned window
+	// stays pinned by [payload.adt] (floor 0x100000000, size 0x180000000).
+	memory@80000000 {
 		device_type = "memory";
-		reg = <0x1 0x00000000 0xf 0x00000000>;
+		reg = <0x0 0x80000000 0x10 0x80000000>;
 	};
 };

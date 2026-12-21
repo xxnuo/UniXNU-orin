@@ -46,6 +46,7 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "build-arm-driver.py AppleKeyStoreState",
   "build-orin-nvme-storage.py",
+  "build-orin-desktop-drivers.py",
 ]
 
 [kernel.embedded_components]
@@ -84,6 +85,7 @@ kernel_args = [
   "native-ufs-root=1",
   "apfs-boot-shim=1",
   "exec-log=1",
+  "gpu-addon=1",
   "tegra-nvme-smmu-bypass=1",
   "tegra-data-persist=2",
   "orin-autoreset=90",
@@ -107,7 +109,7 @@ data_seed_tool = "scripts/make-macos-data-seed.py"
 data_gib = 100
 skip_setup = false
 boot_shims = true
-gpu_addon = false
+gpu_addon = true
 trust_components = [
   "StaticTrustCache",
   "Cryptex1,SystemTrustCache",
