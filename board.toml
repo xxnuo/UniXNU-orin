@@ -81,6 +81,7 @@ kernel_args = [
   "window-auto=0",
   "memory-outside=0",
   "native-ufs-root=1",
+  "apfs-boot-shim=1",
   "tegra-nvme-smmu-bypass=1",
   "tegra-data-persist=2",
   "orin-autoreset=90",
