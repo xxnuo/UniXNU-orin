@@ -103,6 +103,7 @@ kernel_args = [
   "offline-legacy-transfer=1",
   "offline-legacy-phase=4",
   "offline-legacy-cpu-present=1",
+  "legacy-gop-wc=1",
   "offline-key-events=1",
   "fb-half=2",
   "vsync=60",
