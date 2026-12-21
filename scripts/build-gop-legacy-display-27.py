@@ -369,7 +369,14 @@ public:
         .read_text().strip().rstrip(',')
     )
     kits = ROOT / 'kits/orin'
-    compile_cpp(record, kits / 'OrinLegacyDisplayProbe.cpp', out / 'OrinLegacyDisplayProbe.o')
+    extra_cflags = os.environ.get('XNU_EXTRA_CFLAGS', '')
+    probe_flags = (
+        ('-DXNU_ORIN_NVIDIA_GPU=1',)
+        if ('-DXNU_ORIN_NVIDIA_GPU=1' in extra_cflags or
+            ('-DXNU_ORIN_NVIDIA_GPU=0' not in extra_cflags and (ROOT / 'build/nvidia-gpu/libNvidiaGpu.a').is_file()))
+        else ()
+    )
+    compile_cpp(record, kits / 'OrinLegacyDisplayProbe.cpp', out / 'OrinLegacyDisplayProbe.o', probe_flags)
     compile_c(kits / 'LegacyDisplaySupport27.c', out / 'LegacyDisplaySupport27.c.o')
 
     support_cpp = out / 'LegacyDisplaySupport27.cpp'
