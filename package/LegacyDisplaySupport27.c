@@ -28,7 +28,7 @@ int boot_progress_pulse_anchor(uintptr_t vaddr, uint64_t bytes, unsigned width,
     return 0;
 }
 
-__attribute__((weak)) bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b,
+bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b,
                                                            uint32_t *c, uint32_t *d) {
     (void)a;
     (void)b;
@@ -37,20 +37,20 @@ __attribute__((weak)) bool native_adreno_both_rings_fences(uint32_t *a, uint32_t
     return false;
 }
 
-__attribute__((weak)) bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
+bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
     (void)submitted;
     (void)retired;
     return false;
 }
 
-__attribute__((weak)) bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *c) {
+bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *c) {
     (void)a;
     (void)b;
     (void)c;
     return false;
 }
 
-__attribute__((weak)) bool native_adreno_surface_fence(uint64_t a, uint64_t b, uint64_t c, void *info) {
+bool native_adreno_surface_fence(uint64_t a, uint64_t b, uint64_t c, void *info) {
     (void)a;
     (void)b;
     (void)c;
@@ -58,38 +58,38 @@ __attribute__((weak)) bool native_adreno_surface_fence(uint64_t a, uint64_t b, u
     return false;
 }
 
-__attribute__((weak)) void native_adreno_register_display_wake(void (*cb)(void *), void *ctx) {
+void native_adreno_register_display_wake(void (*cb)(void *), void *ctx) {
     (void)cb;
     (void)ctx;
 }
 
-__attribute__((weak)) void native_adreno_arm_display_watch(uint32_t a, uint32_t b, uint32_t c, bool d) {
+void native_adreno_arm_display_watch(uint32_t a, uint32_t b, uint32_t c, bool d) {
     (void)a;
     (void)b;
     (void)c;
     (void)d;
 }
 
-__attribute__((weak)) void native_adreno_disarm_display_watch(void) {}
+void native_adreno_disarm_display_watch(void) {}
 
-__attribute__((weak)) bool native_adreno_ring_done_lockfree(uint32_t ring_done[2], uint32_t *epoch) {
+bool native_adreno_ring_done_lockfree(uint32_t ring_done[2], uint32_t *epoch) {
     (void)ring_done;
     (void)epoch;
     return false;
 }
 
-__attribute__((weak)) void native_adreno_scanout_released(void) {}
+void native_adreno_scanout_released(void) {}
 
-__attribute__((weak)) bool native_dpu_ubwc_ready(void) {
+bool native_dpu_ubwc_ready(void) {
     return false;
 }
 
-__attribute__((weak)) void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
+void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
     (void)slot;
     (void)physical;
 }
 
-__attribute__((weak)) bool native_dpu_retain_ubwc_companion(uint64_t a, void **out,
+bool native_dpu_retain_ubwc_companion(uint64_t a, void **out,
                                                             uint32_t *b, uint32_t *c,
                                                             uint32_t *d, uint32_t *e) {
     (void)a;
@@ -101,18 +101,18 @@ __attribute__((weak)) bool native_dpu_retain_ubwc_companion(uint64_t a, void **o
     return false;
 }
 
-__attribute__((weak)) bool native_dpu_ubwc_companion_matches(uint64_t a, const void *b, bool c) {
+bool native_dpu_ubwc_companion_matches(uint64_t a, const void *b, bool c) {
     (void)a;
     (void)b;
     (void)c;
     return false;
 }
 
-__attribute__((weak)) int native_gpu_trace_enabled(void) {
+int native_gpu_trace_enabled(void) {
     return 0;
 }
 
-__attribute__((weak)) void native_gpu_trace_record(uint32_t event, uint32_t pid,
+void native_gpu_trace_record(uint32_t event, uint32_t pid,
                                                    const uint64_t *values, uint32_t count) {
     (void)event;
     (void)pid;
@@ -120,33 +120,33 @@ __attribute__((weak)) void native_gpu_trace_record(uint32_t event, uint32_t pid,
     (void)count;
 }
 
-__attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
+uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
     (void)slot;
     (void)pages;
     (void)count;
     return 0;
 }
 
-__attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
+volatile uint32_t native_ufs_dpu_state = 0;
 
-__attribute__((weak)) void sheng_display_standby_notify(bool off) {
+void sheng_display_standby_notify(bool off) {
     (void)off;
 }
 
-__attribute__((weak)) void sheng_display_standby_wait_awake(void) {}
+void sheng_display_standby_wait_awake(void) {}
 
-__attribute__((weak)) void sheng_dpu_vblank_arm(bool enable) {
+void sheng_dpu_vblank_arm(bool enable) {
     (void)enable;
 }
 
-__attribute__((weak)) uint64_t sheng_dpu_vblank_last_abs(void) {
+uint64_t sheng_dpu_vblank_last_abs(void) {
     return 0;
 }
 
-__attribute__((weak)) int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
+int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
     (void)cb;
     (void)ctx;
     return -1;
 }
 
-__attribute__((weak)) void sheng_gpu_note_display_wait(void) {}
+void sheng_gpu_note_display_wait(void) {}
