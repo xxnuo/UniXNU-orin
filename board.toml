@@ -46,6 +46,7 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "build-orin-nvme-storage.py",
   "build-orin-board-services.py",
+  "build-orin-nvidia-gpu.py",
   "build-gop-legacy-display-27.py",
 ]
 
@@ -107,6 +108,8 @@ kernel_args = [
   "fb-half=2",
   "vsync=60",
   "ethernet=1",
+  "nvidia-gpu=1",
+  "nvidia-selftest=1",
   "disable-watchdogd=1",
   "aks=1",
   "aks-data-identity=2",
