@@ -34,6 +34,9 @@ extern "C" const unsigned native_legacy_request_layout[6] __attribute__((weak_im
 extern "C" volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
 extern "C" void native_keystore_probe(void);
 extern "C" void orin_ethernet_probe(void);
+#if defined(XNU_ORIN_NVIDIA_GPU) && XNU_ORIN_NVIDIA_GPU
+extern "C" void nvidia_gpu_probe(void);
+#endif
 
 static IOService *pendingLegacyDisplay;
 extern "C" {
@@ -482,6 +485,9 @@ void native_legacy_display_probe(void) {
 void native_legacy_display_late_probe(void) {
     native_keystore_probe();
     orin_ethernet_probe();
+#if defined(XNU_ORIN_NVIDIA_GPU) && XNU_ORIN_NVIDIA_GPU
+    nvidia_gpu_probe();
+#endif
 
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }
