@@ -389,7 +389,8 @@ static int blitScaledB3a8(volatile void *dst,uint64_t dstLen,uint64_t dstStride,
 }
 extern "C" volatile uint32_t native_legacy_frame_count;
 extern "C" volatile uint32_t native_legacy_present_count;
-extern "C" volatile uint32_t native_legacy_lit_seen;''',
+extern "C" volatile uint32_t native_legacy_lit_seen;
+extern "C" void orin_fb_maybe_start_dump(uint64_t litPixels, uint32_t width, uint32_t height, uint64_t rowBytes);''',
         'nativeBgra/nativeHalf/nativeScanoutFormat',
     )
 
@@ -469,6 +470,7 @@ extern "C" volatile uint32_t native_legacy_lit_seen;''',
             if(scanLit) {
                 if(!b3a8 && !half)(void)native_legacy_frame_scan(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,litStats);
                 native_legacy_frame_observed(b3a8?3u:(half?2u:1u),litStats[0],litStats[1],litStats[2],litStats[3],litStats[4]);
+                orin_fb_maybe_start_dump(litStats[0],width,height,video.v_rowBytes);
             }
             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(half?9:8);obsPath(half?5:4);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
@@ -484,7 +486,10 @@ extern "C" volatile uint32_t native_legacy_lit_seen;''',
             }
             __asm__ volatile("dsb sy" ::: "memory");
             {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
-            if(scanLit)native_legacy_frame_observed(3u,litStats[0],litStats[1],litStats[2],litStats[3],litStats[4]);
+            if(scanLit) {
+                native_legacy_frame_observed(3u,litStats[0],litStats[1],litStats[2],litStats[3],litStats[4]);
+                orin_fb_maybe_start_dump(litStats[0],width,height,video.v_rowBytes);
+            }
             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(8);
             obsPath(4);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
@@ -503,6 +508,7 @@ extern "C" volatile uint32_t native_legacy_lit_seen;''',
             if(scanLit) {
                 (void)native_legacy_frame_scan(reinterpret_cast<const void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,width,height,litStats);
                 native_legacy_frame_observed(2u,litStats[0],litStats[1],litStats[2],litStats[3],litStats[4]);
+                orin_fb_maybe_start_dump(litStats[0],width,height,video.v_rowBytes);
             }
             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             obsPath(5);
@@ -523,6 +529,7 @@ extern "C" volatile uint32_t native_legacy_lit_seen;''',
         if(scanLit) {
             (void)native_legacy_frame_scan(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,litStats);
             native_legacy_frame_observed(1u,litStats[0],litStats[1],litStats[2],litStats[3],litStats[4]);
+            orin_fb_maybe_start_dump(litStats[0],width,height,video.v_rowBytes);
         }
         OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);''',
         'kickOnce bgra lit',
@@ -584,6 +591,22 @@ extern "C" volatile uint32_t native_legacy_lit_seen;''',
                     }
                 }''',
         'validateSwap b3a8/options',
+    )
+
+    # Use IOAV colorimetry=1 (standard 8-bit sRGB) rather than 16 (NativeRGB) so macOS 27.3
+    # QuartzCore selects 1-plane 32-bit 'BGRA' (MTLPixelFormatBGRA8Unorm=80) instead of 2-plane
+    # 10-bit 'b3a8' (RGB10A8_2P_XR10=550), matching UniXNU-sheng/package/ShengExternalDisplay.cpp.
+    nld_src = patch_once(
+        nld_src,
+        'native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr)',
+        'native_legacy_ioav_color(2,8,0,0,0,1,false,nullptr,nullptr,nullptr,nullptr)',
+        'ioav colorimetry 1',
+    )
+    nld_src = patch_once(
+        nld_src,
+        '"DefaultColorSpaceIsSRGB",kOSBooleanFalse',
+        '"DefaultColorSpaceIsSRGB",kOSBooleanTrue',
+        'default colorspace srgb',
     )
 
     nld_staged = out / 'NativeLegacyDisplay.orin.cpp'

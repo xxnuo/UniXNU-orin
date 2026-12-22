@@ -231,6 +231,219 @@ static void recordRejectedSwap(unsigned reason, const void *request, const void 
     memcpy(native_legacy_rej_class, name, sizeof(name));
 }
 
+static bool orin_fb_debug_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned v = 0;
+        cached = (PE_parse_boot_argn("nvidia-gpu-debug", &v, sizeof(v)) && v == 1u) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static bool orin_fb_dump_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned v = 0;
+        cached = (PE_parse_boot_argn("orin-fb-dump", &v, sizeof(v)) && v == 1u) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static volatile uint32_t gFbDumpStarted;
+static volatile uint64_t gFbDumpMaxLit;
+static uint32_t gFbDumpWidth, gFbDumpHeight;
+static uint64_t gFbDumpRowBytes;
+
+static void orin_fb_b64_emit(const uint8_t *src, size_t len, char *out, size_t cap) {
+    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 5u < cap; i += 3u) {
+        const uint32_t a = src[i];
+        const uint32_t b = (i + 1u < len) ? src[i + 1u] : 0u;
+        const uint32_t c = (i + 2u < len) ? src[i + 2u] : 0u;
+        const uint32_t t = (a << 16) | (b << 8) | c;
+        out[o++] = kB64[(t >> 18) & 63u];
+        out[o++] = kB64[(t >> 12) & 63u];
+        out[o++] = (i + 1u < len) ? kB64[(t >> 6) & 63u] : '=';
+        out[o++] = (i + 2u < len) ? kB64[t & 63u] : '=';
+    }
+    out[o] = '\0';
+}
+
+static size_t orin_fb_pack_row_rgb888_rle(const uint8_t *rgb, uint32_t w, uint8_t *out, size_t cap) {
+    // 4-byte RGB888 run: [run_minus_1 (u8, 0..255), R, G, B].
+    size_t o = 0;
+    uint32_t i = 0;
+    while (i < w) {
+        if (o + 4u > cap) return cap + 1u;
+        const uint8_t r = rgb[i * 3u + 0u];
+        const uint8_t g = rgb[i * 3u + 1u];
+        const uint8_t b = rgb[i * 3u + 2u];
+        uint32_t run = 1u;
+        while (i + run < w && run < 256u &&
+               rgb[(i + run) * 3u + 0u] == r &&
+               rgb[(i + run) * 3u + 1u] == g &&
+               rgb[(i + run) * 3u + 2u] == b) {
+            ++run;
+        }
+        out[o++] = static_cast<uint8_t>(run - 1u);
+        out[o++] = r;
+        out[o++] = g;
+        out[o++] = b;
+        i += run;
+    }
+    return o;
+}
+
+static void orin_fb_dump_region(const char *tag,
+                                const volatile uint8_t *fb,
+                                uint64_t fbLen,
+                                uint64_t rowBytes,
+                                uint32_t fbW,
+                                uint32_t fbH,
+                                uint32_t ox,
+                                uint32_t oy,
+                                uint32_t outW,
+                                uint32_t outH,
+                                uint32_t scale) {
+    uint8_t rgb[512u * 3u];
+    uint8_t rle[512u * 3u];
+    char b64[200];
+    if (outW > 512u || !scale) return;
+    printf("ORIN-FB-BEGIN %s %u %u\n", tag, outW, outH);
+    const size_t rawLen = static_cast<size_t>(outW) * 3u;
+    for (uint32_t y = 0; y < outH; ++y) {
+        for (uint32_t x = 0; x < outW; ++x) {
+            uint32_t rs = 0, gs = 0, bs = 0, cnt = 0;
+            for (uint32_t sy = 0; sy < scale; ++sy) {
+                const uint32_t py = oy + y * scale + sy;
+                if (py >= fbH) continue;
+                const uint64_t rowOff = static_cast<uint64_t>(py) * rowBytes;
+                if (rowOff + static_cast<uint64_t>(fbW) * 4u > fbLen) continue;
+                const volatile uint32_t *inRow = reinterpret_cast<const volatile uint32_t *>(fb + rowOff);
+                for (uint32_t sx = 0; sx < scale; ++sx) {
+                    const uint32_t px = ox + x * scale + sx;
+                    if (px >= fbW) continue;
+                    const uint32_t p = inRow[px];
+                    bs += (p & 0xFFu);
+                    gs += ((p >> 8) & 0xFFu);
+                    rs += ((p >> 16) & 0xFFu);
+                    ++cnt;
+                }
+            }
+            rgb[x * 3u + 0u] = cnt ? static_cast<uint8_t>(rs / cnt) : 0u;
+            rgb[x * 3u + 1u] = cnt ? static_cast<uint8_t>(gs / cnt) : 0u;
+            rgb[x * 3u + 2u] = cnt ? static_cast<uint8_t>(bs / cnt) : 0u;
+        }
+        const size_t rlen = orin_fb_pack_row_rgb888_rle(rgb, outW, rle, rawLen - 1u);
+        const bool useRle = (rlen < rawLen);
+        const uint8_t *payload = useRle ? rle : rgb;
+        const size_t plen = useRle ? rlen : rawLen;
+        const unsigned mode = useRle ? 1u : 0u;
+        size_t pos = 0;
+        uint32_t chunk = 0;
+        while (pos < plen) {
+            size_t take = plen - pos;
+            if (take > 90u) take = 90u; // 120 base64 chars per UART line
+            orin_fb_b64_emit(payload + pos, take, b64, sizeof(b64));
+            printf("ORIN-FB-ROW %s %u %u %u %s\n", tag, y, mode, chunk++, b64);
+            pos += take;
+        }
+        if ((y & 3u) == 3u) IOSleep(2);
+    }
+    printf("ORIN-FB-END %s\n", tag);
+}
+
+static void orin_fb_dump_worker(void *, wait_result_t) {
+    // Wait for WindowServer desktop (present count >= 65) and >= 20% non-black,
+    // or both MenuBar (y=24) and Dock (y=h-36) rows lit after 45s (up to 75s total).
+    for (uint32_t s = 0; s < 75u; ++s) {
+        const uintptr_t virt = static_cast<uintptr_t>(native_legacy_gop_virtual);
+        const uint64_t fbLen = native_legacy_gop_bytes;
+        const uint32_t w = gFbDumpWidth;
+        const uint32_t h = gFbDumpHeight;
+        const uint64_t rb = gFbDumpRowBytes;
+        const uint32_t presents = static_cast<uint32_t>(native_legacy_present_count);
+        if (presents >= 65u && virt && fbLen && w >= 16u && h >= 48u && rb >= static_cast<uint64_t>(w) * 4u) {
+            const volatile uint8_t *fb = reinterpret_cast<const volatile uint8_t *>(virt);
+            uint32_t total = 0, nonBlack = 0;
+            for (uint32_t gy = 0; gy < 16u; ++gy) {
+                const uint32_t py = (gy * h) / 16u;
+                const uint64_t rowOff = static_cast<uint64_t>(py) * rb;
+                if (rowOff + static_cast<uint64_t>(w) * 4u > fbLen) continue;
+                const volatile uint32_t *inRow = reinterpret_cast<const volatile uint32_t *>(fb + rowOff);
+                for (uint32_t gx = 0; gx < 16u; ++gx) {
+                    const uint32_t px = (gx * w) / 16u;
+                    ++total;
+                    if ((inRow[px] & 0x00FFFFFFu) != 0u) ++nonBlack;
+                }
+            }
+            if (total > 0u && nonBlack * 5u >= total) break;
+            if (s >= 45u) {
+                bool menuLit = false, dockLit = false;
+                const uint64_t mbOff = 24ULL * rb;
+                const uint64_t dkOff = static_cast<uint64_t>(h - 36u) * rb;
+                if (mbOff + static_cast<uint64_t>(w) * 4u <= fbLen) {
+                    const volatile uint32_t *mbRow = reinterpret_cast<const volatile uint32_t *>(fb + mbOff);
+                    for (uint32_t px = 0; px < w; px += 8u) {
+                        if ((mbRow[px] & 0x00FFFFFFu) != 0u) { menuLit = true; break; }
+                    }
+                }
+                if (dkOff + static_cast<uint64_t>(w) * 4u <= fbLen) {
+                    const volatile uint32_t *dkRow = reinterpret_cast<const volatile uint32_t *>(fb + dkOff);
+                    for (uint32_t px = 0; px < w; px += 8u) {
+                        if ((dkRow[px] & 0x00FFFFFFu) != 0u) { dockLit = true; break; }
+                    }
+                }
+                if (menuLit && dockLit) break;
+            }
+        }
+        IOSleep(1000);
+    }
+    // Give WallpaperAgent / iconservicesagent / Dock slide-up / ControlCenter 12s to settle.
+    IOSleep(12000);
+    const uintptr_t virt = static_cast<uintptr_t>(native_legacy_gop_virtual);
+    const uint64_t fbLen = native_legacy_gop_bytes;
+    const uint32_t w = gFbDumpWidth;
+    const uint32_t h = gFbDumpHeight;
+    const uint64_t rb = gFbDumpRowBytes;
+    if (!virt || !fbLen || !w || !h || !rb) {
+        printf("ORIN-FB-ABORT virt=0x%llx len=%llu %ux%u rb=%llu\n",
+                static_cast<unsigned long long>(virt), fbLen, w, h, rb);
+        return;
+    }
+    const volatile uint8_t *fb = reinterpret_cast<const volatile uint8_t *>(virt);
+    printf("ORIN-FB-CAPTURE %ux%u rb=%llu presents=%u max_lit=%llu\n",
+            w, h, rb, static_cast<unsigned>(native_legacy_present_count), gFbDumpMaxLit);
+    // 1. Full desktop downsampled 8x8 (1920x1080 -> 240x135, lossless RGB888).
+    orin_fb_dump_region("FULL", fb, fbLen, rb, w, h, 0u, 0u,
+                        (w >= 8u) ? (w / 8u) : w, (h >= 8u) ? (h / 8u) : h, (w >= 8u) ? 8u : 1u);
+    // 2. 1:1 Menu bar crop (top-left 320x44).
+    orin_fb_dump_region("MENUBAR", fb, fbLen, rb, w, h, 0u, 0u,
+                        (w >= 320u) ? 320u : w, (h >= 44u) ? 44u : h, 1u);
+    // 3. 1:1 Dock crop (bottom-center 440x88).
+    const uint32_t dw = (w >= 440u) ? 440u : w;
+    const uint32_t dh = (h >= 88u) ? 88u : h;
+    orin_fb_dump_region("DOCK", fb, fbLen, rb, w, h, (w - dw) / 2u, h - dh, dw, dh, 1u);
+}
+
+void orin_fb_maybe_start_dump(uint64_t litPixels, uint32_t width, uint32_t height, uint64_t rowBytes) {
+    if (!orin_fb_dump_enabled()) return;
+    uint64_t prev = __atomic_load_n(&gFbDumpMaxLit, __ATOMIC_RELAXED);
+    if (litPixels > prev) __atomic_store_n(&gFbDumpMaxLit, litPixels, __ATOMIC_RELAXED);
+    if (litPixels == 0ULL) return;
+    if (__atomic_exchange_n(&gFbDumpStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    gFbDumpWidth = width;
+    gFbDumpHeight = height;
+    gFbDumpRowBytes = rowBytes;
+    thread_t thr = THREAD_NULL;
+    if (kernel_thread_start(orin_fb_dump_worker, nullptr, &thr) == KERN_SUCCESS && thr != THREAD_NULL) {
+        thread_deallocate(thr);
+    } else {
+        printf("ORIN-FB-ABORT thread_start failed\n");
+    }
+}
+
 void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, uint64_t miny,
                                   uint64_t maxx, uint64_t maxy) {
     const uint32_t n = native_legacy_frame_count;
@@ -251,9 +464,11 @@ void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, 
         native_legacy_frame_stats[n][4] = maxy;
     }
     native_legacy_frame_count = n + 1u;
-    if (n < 32u || firstLit || (n < 128u && (n & 7u) == 0u)) {
-        printf("orin-fb: frame %u (present %u) kind %u: %llu lit pixels in (%llu,%llu)-(%llu,%llu)\n",
-               n, p, kind, count, minx, miny, maxx, maxy);
+    if (orin_fb_debug_enabled() || (firstLit && orin_fb_dump_enabled())) {
+        if (n < 32u || firstLit || (n < 128u && (n & 7u) == 0u)) {
+            printf("orin-fb: frame %u (present %u) kind %u: %llu lit pixels in (%llu,%llu)-(%llu,%llu)\n",
+                   n, p, kind, count, minx, miny, maxx, maxy);
+        }
     }
 }
 
@@ -318,7 +533,7 @@ void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
     native_legacy_copy_last = ticks;
     native_legacy_copy_sum = native_legacy_copy_sum + ticks;
     if (ticks > native_legacy_copy_max) native_legacy_copy_max = ticks;
-    if (native_legacy_copy_n <= 32u) {
+    if (orin_fb_debug_enabled() && native_legacy_copy_n <= 32u) {
         uint64_t frequency = 0;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
         printf("orin-fb: copy %u: %llu bytes in %llu us\n",

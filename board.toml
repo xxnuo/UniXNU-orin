@@ -75,18 +75,14 @@ title = "UniXNU (macOS 27.3 - Orin)"
 timeout = 2
 root_policies = "{tree}/build/tegra-nvme-storage/root-policies.bin"
 kernel_args = [
-  "-v",
-  "-noprogress",
   "serial=3",
   "tegra-tcu=1",
-  "vc-text=1",
   "timebase-hz=24000000",
   "smp=1",
   "window-auto=0",
   "memory-outside=0",
   "native-ufs-root=1",
   "apfs-boot-shim=1",
-  "exec-log=1",
   "gpu-addon=1",
   "tegra-nvme-smmu-bypass=1",
   "tegra-data-persist=2",
@@ -112,6 +108,10 @@ kernel_args = [
   "disable-watchdogd=1",
   "aks=1",
   "aks-data-identity=2",
+  "validation_disables=0x10",
+  "ci-mps=0",
+  "exec-env=iconservicesagent:CI_ENABLE_MPS=0",
+  "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget",
 ]
 
 # Signed-text fixup (26C5035r QuartzCore IOMFBDisplay::framebuffer_pixel_format):

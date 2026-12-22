@@ -3,12 +3,15 @@
 // aligned with UniXNU-sheng/package/KeyStoreProbe.cpp.
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSKext.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+extern "C" int uart_getc(void);
 #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST) && __has_include("NativeKeyStoreIdentityFile.h")
 #include "NativeKeyStoreIdentityFile.h"
 #define ORIN_HAVE_AKS_IDENTITY_FILE 1
@@ -221,7 +224,14 @@ static void native_keyevents_probe(void) {
     IOService *service = native_keyevents_allocate();
     const bool initialized = service && service->init();
     if (initialized) {
-        service->setProperty("NativeSandboxGrantProcess", "contextstored,audiomxd");
+        service->setProperty(
+            "NativeSandboxGrantProcess",
+            "contextstored,ContextStoreAgent,audiomxd,pboard,usernotificationsd,linkd,"
+            "siriinferenced,siriknowledged,sharingd,coreservicesd,lsd,WindowServer,"
+            "loginwindow,talagentd,Finder,Dock,com.apple.dock.extra,SystemUIServer,"
+            "ControlCenter,MenuBarAgent,SystemSettings,iconservicesagent,iconservicesd,"
+            "WallpaperAgent,WallpaperAerialsExtension,WallpaperImageExtension,"
+            "transparencyd,StatusKitAgent,mlhostd");
     }
     const bool attached = initialized && service->attach(provider);
     const bool started = attached && service->start(provider);
@@ -238,7 +248,50 @@ static void native_keyevents_probe(void) {
             native_aks_state_enabled() ? 1u : 0u, native_aks_lock_state(), native_aks_ref_key_enabled());
 }
 
+static volatile uint32_t gOrinUartResetStarted = 0;
+
+static void orin_uart_reset_thread(void *, wait_result_t) {
+    static const char kMagic[] = "!!ORIN_RESET!!";
+    constexpr size_t kMagicLen = sizeof(kMagic) - 1u;
+    // Drain any stale boot RX bytes before arming matcher.
+    IOSleep(1500);
+    while (uart_getc() >= 0) {}
+    size_t matched = 0;
+    for (;;) {
+        int ch = uart_getc();
+        if (ch < 0) {
+            IOSleep(100);
+            continue;
+        }
+        const char c = static_cast<char>(ch);
+        if (c == kMagic[matched]) {
+            if (++matched == kMagicLen) {
+                printf("\nOrinReset: host UART !!ORIN_RESET!! received -> PSCI SYSTEM_RESET\n");
+                PEHaltRestart(kPERestartCPU);
+                matched = 0;
+            }
+        } else {
+            matched = (c == kMagic[0]) ? 1u : 0u;
+        }
+    }
+}
+
+static void orin_start_uart_reset_poller(void) {
+    uint32_t tcu = 0;
+    if (!PE_parse_boot_argn("tegra-tcu", &tcu, sizeof(tcu)) || tcu == 0u) return;
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&gOrinUartResetStarted, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return;
+    }
+    thread_t th = THREAD_NULL;
+    if (kernel_thread_start(orin_uart_reset_thread, nullptr, &th) == KERN_SUCCESS && th != THREAD_NULL) {
+        thread_deallocate(th);
+    }
+}
+
 void native_keystore_probe(void) {
+    orin_start_uart_reset_poller();
     native_keyevents_probe();
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("offline-keystore", &enabled, sizeof(enabled)) || enabled != 1u ||
