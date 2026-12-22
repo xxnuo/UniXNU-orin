@@ -124,6 +124,8 @@ volatile uint32_t native_legacy_rej_state[3], native_legacy_rej_options[3], nati
 char native_legacy_rej_class[32];
 volatile uint64_t native_legacy_rej_surface[7];
 volatile uint32_t native_legacy_frame_count;
+volatile uint32_t native_legacy_present_count;
+volatile uint32_t native_legacy_lit_seen;
 volatile uint32_t native_legacy_frame_kind[32];
 volatile uint32_t native_legacy_frame_time[32];
 volatile uint64_t native_legacy_frame_stats[32][5];
@@ -232,6 +234,9 @@ static void recordRejectedSwap(unsigned reason, const void *request, const void 
 void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, uint64_t miny,
                                   uint64_t maxx, uint64_t maxy) {
     const uint32_t n = native_legacy_frame_count;
+    const uint32_t p = native_legacy_present_count;
+    const bool firstLit = (count > 0ULL && !native_legacy_lit_seen);
+    if (firstLit) native_legacy_lit_seen = 1u;
     uint64_t now = 0, frequency = 0;
     __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(now));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
@@ -246,9 +251,9 @@ void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, 
         native_legacy_frame_stats[n][4] = maxy;
     }
     native_legacy_frame_count = n + 1u;
-    if (n < 32u) {
-        printf("orin-fb: frame %u kind %u: %llu lit pixels in (%llu,%llu)-(%llu,%llu)\n",
-               n, kind, count, minx, miny, maxx, maxy);
+    if (n < 32u || firstLit || (n < 128u && (n & 7u) == 0u)) {
+        printf("orin-fb: frame %u (present %u) kind %u: %llu lit pixels in (%llu,%llu)-(%llu,%llu)\n",
+               n, p, kind, count, minx, miny, maxx, maxy);
     }
 }
 
@@ -282,6 +287,22 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
     } else {
         native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1;
         recordRejectedSwap(reason, request, surface);
+        if (native_legacy_swap_rejected_count <= 8u) {
+            printf("orin-fb: swap rejected #%u reason=%u cls=%s state=(0x%x,0x%x,0x%x) opt=(0x%x,0x%x,0x%x) dims=%ux%u r0=(%u,%u,%u,%u) r1=(%u,%u,%u,%u) surf=(%llux%llu fmt=0x%x pl=%u st=%llu al=%llu dl=%llu) s1=0x%llx\n",
+                   native_legacy_swap_rejected_count, reason, native_legacy_rej_class,
+                   native_legacy_rej_state[0], native_legacy_rej_state[1], native_legacy_rej_state[2],
+                   native_legacy_rej_options[0], native_legacy_rej_options[1], native_legacy_rej_options[2],
+                   native_legacy_rej_size[0], native_legacy_rej_size[1],
+                   native_legacy_rej_rects[0][0], native_legacy_rej_rects[0][1],
+                   native_legacy_rej_rects[0][2], native_legacy_rej_rects[0][3],
+                   native_legacy_rej_rects[1][0], native_legacy_rej_rects[1][1],
+                   native_legacy_rej_rects[1][2], native_legacy_rej_rects[1][3],
+                   native_legacy_rej_surface[0], native_legacy_rej_surface[1],
+                   static_cast<unsigned>(native_legacy_rej_surface[2]),
+                   static_cast<unsigned>(native_legacy_rej_surface[3]),
+                   native_legacy_rej_surface[4], native_legacy_rej_surface[5],
+                   native_legacy_rej_surface[6], native_legacy_rej_surfaces[1]);
+        }
     }
     native_legacy_swap_validation_calls = native_legacy_swap_validation_calls + 1;
     native_legacy_swap_validation_result = accepted;

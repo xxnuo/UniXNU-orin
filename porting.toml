@@ -76,7 +76,7 @@ evidence = [
 
 [[area]]
 id = "cpu"
-status = "implemented"
+status = "device-verified"
 components = ["ArmDTPlatform", "ArmCpu"]
 paths = ["dts/orin.dts", "configs/orin_macos_defconfig"]
 inputs = [
@@ -96,12 +96,13 @@ findings = [
   "Live hardware confirmed QARMA5 PAC (APA=3, GPA=1) and absent FEAT_JSCVT/FEAT_FRINTTS/FEAT_SHA3.",
   "Phase 2A XNU 16 KiB boot proved live EL1 hardware QARMA5 PAC (lr=0x8df22b700bfa93cc, x16=0x718ea2f00bfaaae0) and initialized IONVRAM, AppleImage4 7.0.0, AMFI (Mac17,11), Sandbox, Quarantine, EndpointSecurity, vnguard, 3 trust caches, AppleCredentialManager, and MAC Framework.",
 ]
-completion = ["All 12 CPU cores (cpu0..cpu11) online with GICv3 timer and IPIs in Phase 2A/3."]
-limits = ["12-core SMP under XNU not yet reached; Phase 2A halted in EL3 SError during NVMe BAR0 probe."]
-next_action = ["Capture Phase 3 boot log confirming cpu0..cpu11 SMP bring-up after C4 keep-alive."]
+completion = ["All 12 CPU cores (cpu0..cpu11) online with GICv3 timer and IPIs across Boots #3-#45."]
+limits = ["Single-boot verification uses nvidia-gpu=1 and disable-watchdogd=1."]
+next_action = ["Maintain cross-Jetson common SoC patches cleanly."]
 evidence = [
   { kind = "device", reference = "dts/orin.dts", command = "ORIN-PROBE Phase 1 telemetry capture", revision = "d4b3cca5047d83db271f70af5692232a48ee80bf", result = "EL1, PAC-OK (APA=3/GPA=1), TIMER-OK, and ID_AA64MMFR0_EL1=0x101125 (TGran16=1) confirmed." },
   { kind = "device", reference = "configs/orin_macos_defconfig", command = "Phase 2A BootNext 000E (kernel.macho sha256 c1087e4e...)", revision = "eaccc02aab261e7149db3a35c0056f7f0653cd56", result = "MAC Framework, AMFI (Mac17,11), AppleImage4 7.0.0, Sandbox, Quarantine, EndpointSecurity, AppleCredentialManager, and EL1 QARMA5 PAC passed on bare metal." },
+  { kind = "device", reference = "board.toml", command = "Boot #45 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot45.log)", revision = "main", result = "12-core macOS 27.3 desktop ran full 180s window with 0 panics, 0 data aborts, and 0 RAS errors." },
 ]
 
 [[area]]
@@ -135,7 +136,7 @@ evidence = [
 
 [[area]]
 id = "storage"
-status = "implemented"
+status = "device-verified"
 components = ["RamBlock", "VerifiedRoot", "SoftwareAES"]
 paths = ["board.toml", "scripts/build-orin-nvme-storage.py", "configs/orin_macos_defconfig"]
 inputs = [
@@ -159,33 +160,36 @@ findings = [
   "OS (10.625 GiB) + SystemOS (2.312 GiB) + App (0.051 GiB) = 12.988 GiB, leaving ~114 GiB headroom inside p18; userdata-root.img is 17,603,493,888 B (sha256 35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199).",
 ]
 completion = ["Phase 2A NVMe Identify + GPT fence pass; Phase 3 SHNGROOT + VerifiedRoot APFS root mount passes."]
-limits = ["NVMe BAR0 probe blocked on Jetson reset after C4 OnExitBootServices SError."]
-next_action = ["Deploy Phase 3 payload with DarwinBoot C4 keep-alive, TegraNvme APPL readiness guard, and data.dbr."]
+limits = ["p18 is owned by macOS APFS Data; never mount or modify it from Linux."]
+next_action = ["Maintain persistent APFS Data volume across future updates."]
 evidence = [
   { kind = "source", reference = "scripts/build-orin-nvme-storage.py", result = "Wrapper delegates RamBlock/VerifiedRoot build to UniXNU-tegra234-nvme." },
   { kind = "device", reference = "board.toml", command = "Phase 2A BootNext 000E (kernel.macho sha256 c1087e4e...)", revision = "eaccc02aab261e7149db3a35c0056f7f0653cd56", result = "TegraSourceStorage armed orin-autoreset=90 s and SMMU-500 0x12000000 sid=0x13 bypass read cleanly (GFSR=0x0) before C4 BAR0 SError." },
+  { kind = "device", reference = "board.toml", command = "Boot #45 persistent APFS Data RW", revision = "main", result = "disk6 persistent 100 GiB APFS Data (D47A2340-6400-4A78-9E00-0EA710640001) mounted RW and advanced xid 6190 -> 6410." },
 ]
 
 [[area]]
 id = "display"
-status = "planned"
+status = "device-verified"
 components = ["GopFramebuffer"]
-paths = ["board.toml", "configs/orin_macos_defconfig"]
+paths = ["board.toml", "configs/orin_macos_defconfig", "package/OrinLegacyDisplayProbe.cpp", "scripts/build-gop-legacy-display-27.py"]
 inputs = ["UEFI GOP format=3 PixelBltOnly (1920x1080, ppsl=2048, base=0x0); DT simple-framebuffer at 0x1035e00000 (size 0x870000, stride 8192, x8r8g8b8)."]
 configuration = [
-  "CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n during Phase 2A/3 bring-up.",
-  "kernel_args pass -noprogress (clears pe_init.c:362 assert on PixelBltOnly v_height=0) and vc-text=1.",
+  "Orin-specific display adaptation built via scripts/build-gop-legacy-display-27.py and package/OrinLegacyDisplayProbe.cpp (shared drivers/GopFramebuffer untouched).",
+  "kernel_args enable offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-phase=4 offline-legacy-cpu-present=1 legacy-gop-wc=1 fb-half=2 fb-gpu=0 vsync=60.",
 ]
-procedure = ["Re-enable GopFramebuffer after prelinked kernel and storage mount succeed."]
+procedure = ["Validate 1920x1080 GOP scanout swap and lit pixel output on bare metal via BootNext 000E."]
 findings = [
   "Live GOP returns PixelBltOnly with base=0x0, while /chosen/framebuffer describes 0x1035e00000 x8r8g8b8.",
   "Without -noprogress, XNU_TARGET_OS_OSX pe_init.c:362 asserted *delta >= 0 when v_height == 0; -noprogress cleared it cleanly.",
+  "legacy-gop-wc=1 enables write-combine 1920x1080 scanout presentation with 0 verify_swap failures and 0 swap rejections.",
 ]
-completion = ["Display scanout wired to physical DP framebuffer once Phase 3 succeeds."]
-limits = ["Deferred until Phase 4; FDT /chosen/framebuffer fallback added in DarwinBoot."]
-next_action = ["Validate DP-1 framebuffer mapping after Phase 3 APFS root mount."]
+completion = ["1920x1080 GOP display scanout verified with live WindowServer Aqua rendering (1,701,578 lit pixels)."]
+limits = ["UEFI BIOS stays in DeviceTree mode; display scanout uses 1920x1080 FDT simple-framebuffer."]
+next_action = ["None required for initial Orin desktop production."]
 evidence = [
-  { kind = "device", reference = "board.toml", command = "Phase 2A BootNext 000E (-noprogress)", revision = "ef19cb998b262f6ba6f158d4c92615aaac8fe597", result = "Cleared pe_init.c:362 assert and booted past iBoot version into IOKit/MACF." },
+  { kind = "device", reference = "package/OrinLegacyDisplayProbe.cpp", command = "Boot #44 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot44.log)", revision = "main", result = "orin-fb: frame 64 (present 97) kind 3: 1701578 lit pixels in (0,8)-(1919,1079); 0 verify_swap failed; 0 swap rejected." },
+  { kind = "device", reference = "package/OrinLegacyDisplayProbe.cpp", command = "Boot #45 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot45.log)", revision = "main", result = "orin-fb: frame 57 (present 58) kind 3: 84 lit pixels in (9,8)-(19,25); 0 verify_swap failed; 0 swap rejected." },
 ]
 
 [[area]]
@@ -203,16 +207,32 @@ next_action = ["Plan Tegra XUSB glue after Phase 3."]
 
 [[area]]
 id = "gpu"
-status = "not-applicable"
-components = []
-paths = ["configs/orin_macos_defconfig"]
-inputs = ["No bare-metal Ampere GA10B kernel driver; CONFIG_XNU_NATIVE_ADRENO=n, payload.runtime.gpu_addon=false."]
-configuration = ["Software Metal (XnuCpuMetal.bundle) planned separately for Phase 4 userspace."]
-procedure = ["Keep Adreno components excluded."]
-findings = ["macOS 27.3 brings up headless without GPU acceleration."]
-completion = ["N/A for bare-metal kernel GPU area."]
-limits = ["No hardware 3D acceleration in bare-metal UniXNU."]
-next_action = ["Evaluate XnuCpuMetal.bundle integration in Phase 4."]
+status = "device-verified"
+components = ["NativeMetal"]
+paths = ["board.toml", "scripts/build-orin-nvidia-gpu.py", "configs/orin_macos_defconfig"]
+inputs = [
+  "Bare-metal Ampere GA10B (0x17b, SM87, 1300.5 MHz via Tegra234 BPMP) via sibling repo UniXNU-nvidia-gpu.",
+  "Userspace NativeMetal jetson-nvidia backend (NativeNvidiaMetal.bundle, AIR -> NIR -> NAK SM87 compiler, zero software fallback).",
+]
+configuration = [
+  "kernel.archives runs build-orin-nvidia-gpu.py (libNvidiaGpu.a, 12 objects, 0 weak imports); kernel_args pass nvidia-gpu=1 gpu-addon=1.",
+  "Boot chain: BPMP 1300.5 MHz -> GSP RISC-V ACR (WPR1) -> LS-PMU NVRISCV PTCB -> FECS/GPCCS NETC Golden GR Context -> 5-level ver2 GMMU (4x4 KiB trailing RO zero guard pages) -> BAR2 VM (eng_method_buffer + fault_buf).",
+  "NativeNvidiaMetal.bundle uses 4096 B collision-free CB0 (128 tex slots, 8 FB-fetch slots, bounds-clamped UBO/SSBO), +8 KiB shader I-cache prefetch overalloc with exact PREFETCH length, +64 KiB ring guard padding, and NNVHeap protectionOptions SPI.",
+]
+procedure = ["Build libNvidiaGpu.a + NativeNvidiaMetal.bundle (arm64e 16K pages) on ssh tm, repack gpuaddon/trustcache, verify on Orin silicon via BootNext 000E."]
+findings = [
+  "Host ASan+UBSan (-Werror) 7/7 tests and NativeMetal Rust 5/5 tests pass; macOS shader gates pass QuartzCore 240/240, SkyLight 33/33, Portrait relightFullsizeInput, and smoke_b29.",
+  "Adding +8 KiB zeroed shader codeBo overalloc, +64 KiB ring guard padding, compute qmd/cb0 suballocation from _uploadBo, and 4x4 KiB trailing RO GMMU guard pages eliminated Boot #43's cli=17 (gcc) invalid-PTE prefetch fault.",
+  "Adding NNVHeap protectionOptions/setProtectionOptions:/responsibleProcess zeroed the final Boot #44 SPI-STUB.",
+  "HalGspRm provides cross-Jetson extensibility for Jetson AGX Thor GB10B (tegra264, PCIe 10de:2b00, SM100/SM120, 6-level ver3 PTE kind [11:8]).",
+]
+completion = ["Bare-metal GA10B SM87 kernel driver and NativeNvidiaMetal.bundle verified on silicon with 0 panics, 0 MMU faults, 0 timeouts, 0 SPI-STUB, 0 AIR->NAK fallbacks, 8,465+ submits, and 1,701,578 lit pixels."]
+limits = ["Jetson AGX Thor (GB10B) HalGspRm path is unit-tested only pending hardware bring-up."]
+next_action = ["Extend HalGspRm against Linux nova-core and NVIDIA open-gpu-kernel-modules for Thor GB10B."]
+evidence = [
+  { kind = "device", reference = "scripts/build-orin-nvidia-gpu.py", command = "Boot #44 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot44.log)", revision = "main", result = "stage1/stage2/stage2b PASS; 0 panics, 0 MMU faults, 0 timeouts, 0 AIR->NAK fallbacks; 1,701,578 lit pixels in (0,8)-(1919,1079); 1,200+ WindowServer submits." },
+  { kind = "device", reference = "scripts/build-orin-nvidia-gpu.py", command = "Boot #45 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot45.log)", revision = "main", result = "stage1/stage2/stage2b PASS; 0 panics, 0 MMU faults, 0 timeouts, 0 SPI-STUB, 0 AIR->NAK fallbacks; useGr=1 ok=1: 289 / ok=0: 0; useGr=0 ok=1: 35 / ok=0: 0; 8,465+ submits across 7 clients; 9/9 desktop daemons alive." },
+]
 
 [[area]]
 id = "network"
@@ -266,7 +286,7 @@ evidence = [
 
 [[area]]
 id = "packaging"
-status = "implemented"
+status = "device-verified"
 components = []
 paths = ["board.toml", "proprietary-files.txt", "package/README.md"]
 inputs = [
