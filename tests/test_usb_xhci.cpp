@@ -108,6 +108,13 @@ void testConstants() {
   assert(kXusbPadctlBase == 0x03520000ULL && kXusbPadctlAoBase == 0x03540000ULL);
   assert(kSmmuNiso1Base == 0x08000000ULL && kSmmuNiso1Inst1Base == 0x07000000ULL &&
          kXusbHostStreamId == 0x0eU);
+  assert(kTegraGpioMainSecBase == 0x02200000ULL && kTegraGpioMainBase == 0x02210000ULL);
+  assert(kTegraPinmuxPac2PageBase + kTegraPinmuxPac2Offset == 0x02448050ULL);
+  assert(tegraGpioCtrlOffset(kBtEnGpioBank, kBtEnGpioPort, kBtEnGpioPin) == 0x0240U);
+  assert(tegraGpioSecOffset(kBtEnGpioBank, kBtEnGpioPort, kBtEnGpioPin) == 0x0050U);
+  assert(tegraGpioCtrlOffset(kPcie3v3GpioBank, kPcie3v3GpioPort, kPcie3v3GpioPin) == 0x4280U);
+  assert(tegraGpioSecOffset(kPcie3v3GpioBank, kPcie3v3GpioPort, kPcie3v3GpioPin) == 0x4060U);
+  assert(kXhciImanIp == 1U && kXhciImanIe == 2U && kXhciSecMaxPasses == 16U);
   assert(kFpciCfgAxiCfg == 0x0f8U && kXusbAxiCfgValue == 0x5U);
   assert(kPadctlUsb2OcMap == 0x010U && kPadctlSsOcMap == 0x014U &&
          kPadctlVbusOcMap == 0x018U && kPadctlOcDet == 0x01cU);
@@ -354,6 +361,171 @@ void testSmmuBypassAndRaceRetry() {
   assert(rep.action == SmmuStreamAction::FaultPending);
 }
 
+void testSecondaryInterrupterDrain() {
+  // 1. Boot #76 regression: IMAN.IP=1 (0x3) with no ERDP advance must NOT spin 16x;
+  //    it must clear IP (RW1C) while preserving IE=1 and break after 1 pass!
+  uint32_t iman = kXhciImanIe | kXhciImanIp; // 0x3
+  uint64_t erdp = 0x1345b8120ULL;
+  uint32_t calls = 0U;
+  auto rw1cWrite = [&](uint32_t v) {
+    // Hardware RW1C semantics on bit 0; RW on bits 31:1.
+    const uint32_t clearedIp = iman & ~(v & kXhciImanIp);
+    iman = (v & ~kXhciImanIp) | (clearedIp & kXhciImanIp);
+  };
+  SecondaryDrainResult res = drainSecondaryInterrupter(
+      kXhciSecMaxPasses, [&]() { return iman; }, rw1cWrite, [&]() { return erdp; },
+      [&]() { ++calls; });
+  assert(!res.progressed && res.passes == 1U && res.drains == 0U && res.ipClears == 1U);
+  assert(calls == 1U && iman == kXhciImanIe);
+
+  // 2. Worst-case stuck IMAN.IP (hardware refuses to clear IP) + no ERDP advance ->
+  //    STILL breaks after 1 pass (zero busy-loop)!
+  iman = kXhciImanIe | kXhciImanIp;
+  calls = 0U;
+  res = drainSecondaryInterrupter(
+      kXhciSecMaxPasses, [&]() { return iman; }, [&](uint32_t) {}, [&]() { return erdp; },
+      [&]() { ++calls; });
+  assert(!res.progressed && res.passes == 1U && res.drains == 0U && calls == 1U);
+
+  // 3. Normal burst: 2 pending TRBs advance ERDP on passes 0 and 1, then stop on pass 2.
+  iman = 0x00001000U | kXhciImanIe | kXhciImanIp; // preserve RsvdP + IE
+  erdp = 0x1345b8100ULL;
+  uint32_t pendingEvents = 2U;
+  calls = 0U;
+  res = drainSecondaryInterrupter(
+      kXhciSecMaxPasses, [&]() { return iman; }, rw1cWrite, [&]() { return erdp; },
+      [&]() {
+        ++calls;
+        if (pendingEvents > 0U) {
+          --pendingEvents;
+          erdp += 16ULL;
+          if (pendingEvents > 0U) iman |= kXhciImanIp; // second event arrives
+        }
+      });
+  assert(res.progressed && res.passes == 3U && res.drains == 2U && res.ipClears == 2U);
+  assert(calls == 3U && res.erdpBefore == 0x1345b8100ULL && res.erdpAfter == 0x1345b8120ULL);
+  assert(iman == (0x00001000U | kXhciImanIe));
+
+  // 4. Idle ring (IMAN.IP=0, ERDP unchanged): zero IMAN writes, 1 handler check.
+  uint32_t imanWrites = 0U;
+  calls = 0U;
+  res = drainSecondaryInterrupter(
+      kXhciSecMaxPasses, [&]() { return iman; }, [&](uint32_t) { ++imanWrites; },
+      [&]() { return erdp; }, [&]() { ++calls; });
+  assert(!res.progressed && res.passes == 1U && res.drains == 0U && res.ipClears == 0U);
+  assert(imanWrites == 0U && calls == 1U);
+
+  // 5. EHB toggle only (low 4 bits of ERDP change, pointer address unchanged) -> no spin.
+  calls = 0U;
+  erdp = 0x1345b8128ULL;
+  res = drainSecondaryInterrupter(
+      kXhciSecMaxPasses, [&]() { return kXhciImanIe; }, [&](uint32_t) {},
+      [&]() { return erdp; }, [&]() {
+        ++calls;
+        erdp = 0x1345b8120ULL; // clears EHB only
+      });
+  assert(!res.progressed && res.passes == 1U && res.drains == 0U && calls == 1U);
+
+  // 6. Continuous burst caps cleanly at maxPasses (16).
+  calls = 0U;
+  erdp = 0x1345b8000ULL;
+  res = drainSecondaryInterrupter(
+      kXhciSecMaxPasses, [&]() { return kXhciImanIe; }, [&](uint32_t) {},
+      [&]() { return erdp; }, [&]() {
+        ++calls;
+        erdp += 16ULL;
+      });
+  assert(res.progressed && res.passes == kXhciSecMaxPasses && res.drains == kXhciSecMaxPasses);
+  assert(calls == kXhciSecMaxPasses);
+
+  // 7. clearImanPending preserves IE and RsvdP while writing bit 0=1 when set.
+  uint32_t irRegs[8] = {0x0000a003U, 0, 0, 0, 0, 0, 0, 0};
+  assert(clearImanPending(irRegs));
+  assert(irRegs[0] == 0x0000a003U);
+  irRegs[0] = 0x0000a002U;
+  assert(!clearImanPending(irRegs));
+  assert(!clearImanPending(nullptr));
+
+  // 8. Idle-skip fast path (forceCheck=false): when IMAN.IP==0 and ERDP.EHB==0,
+  //    skip handler completely (0 calls, skipped=true).
+  calls = 0U;
+  iman = kXhciImanIe; // IP=0
+  erdp = 0x1345b8120ULL; // EHB=0
+  assert(!secondaryInterrupterHasPending(iman, erdp));
+  res = drainSecondaryInterrupter(
+      kXhciSecMaxPasses, [&]() { return iman; }, rw1cWrite, [&]() { return erdp; },
+      [&]() { ++calls; }, /*forceCheck=*/false);
+  assert(res.skipped && !res.progressed && res.passes == 0U && res.drains == 0U && calls == 0U);
+
+  // 9. ERDP.EHB=1 with IMAN.IP=0 (e.g. IMOD pending) still invokes handler even when forceCheck=false!
+  calls = 0U;
+  erdp = 0x1345b8120ULL | kXhciErdpEhb;
+  assert(secondaryInterrupterHasPending(iman, erdp));
+  res = drainSecondaryInterrupter(
+      kXhciSecMaxPasses, [&]() { return iman; }, rw1cWrite, [&]() { return erdp; },
+      [&]() {
+        ++calls;
+        if (calls == 1U) erdp = 0x1345b8130ULL; // consumes TRB and clears EHB
+      },
+      /*forceCheck=*/false);
+  assert(!res.skipped && res.progressed && res.drains == 1U && calls == 2U);
+
+  // 10. Tuned secondary poll cadence bounds (500 us active / 2 ms idle).
+  static_assert(kXhciSecActivePollUs == 500U, "active secondary poll should be 500 us (2 kHz)");
+  static_assert(kXhciSecIdlePollUs == 2000U, "idle secondary poll should be 2000 us (2 ms)");
+}
+
+void testBluetoothGpioAndPinmux() {
+  // 1. Pinmux planner for spi5_mosi_pac2: clears SFIO_SEL, TRISTATE, E_INPUT, LPDR;
+  //    sets RSVD3 + PULL_UP while preserving SCHMT/DRV_TYPE bits.
+  const uint32_t sfioTristate = 0x00003000U | kPinmuxSfioSelBit | kPinmuxTristateBit |
+                                kPinmuxEInputBit | kPinmuxLpdrBit | (1U << 2);
+  const uint32_t planned = planPinmuxGpioOutput(sfioTristate);
+  assert((planned & kPinmuxSfioSelBit) == 0U);
+  assert((planned & kPinmuxTristateBit) == 0U);
+  assert((planned & kPinmuxEInputBit) == 0U);
+  assert((planned & kPinmuxLpdrBit) == 0U);
+  assert((planned & kPinmuxPmMask) == kPinmuxPmRsvd3);
+  assert((planned & kPinmuxPupdMask) == kPinmuxPupdPullUp);
+  assert((planned & 0x00003000U) == 0x00003000U); // preserves unrelated bits
+
+  // 2. Security VM/SCR accessibility checks (gpio-tegra186.c has_vm_support=true).
+  assert(tegraGpioIsAccessible(0x3U, 0x0U));
+  assert(tegraGpioIsAccessible(0x3U, kGpioScrSecRen | kGpioScrSecG1r | kGpioScrSecWen | kGpioScrSecG1w));
+  assert(!tegraGpioIsAccessible(0x1U, 0x0U)); // missing VM write
+  assert(!tegraGpioIsAccessible(0x3U, kGpioScrSecWen)); // missing G1W
+  assert(!tegraGpioIsAccessible(0x3U, kGpioScrSecRen)); // missing G1R
+  assert(!tegraGpioIsAccessible(0xffffffffU, 0x0U));
+
+  // 3. Drive PAC.02 (bank=0, port=1, pin=2) HIGH from floating disabled state.
+  MockMmio sec, gpio;
+  const size_t secOff = tegraGpioSecOffset(kBtEnGpioBank, kBtEnGpioPort, kBtEnGpioPin);
+  const size_t ctrlOff = tegraGpioCtrlOffset(kBtEnGpioBank, kBtEnGpioPort, kBtEnGpioPin);
+  sec.words[(secOff + kGpioVmOff) / 4U] = 0x3U;
+  sec.words[(secOff + kGpioScrOff) / 4U] = 0x0U;
+  gpio.words[(ctrlOff + kGpioEnableConfigOff) / 4U] = 0x0U;
+  gpio.words[(ctrlOff + kGpioOutputControlOff) / 4U] = kGpioOutputFloatedBit;
+  gpio.words[(ctrlOff + kGpioOutputValueOff) / 4U] = 0x0U;
+
+  TegraGpioState before = {}, after = {};
+  assert(enableTegraGpioOutputHigh(sec.io(), gpio.io(),
+                                   kBtEnGpioBank, kBtEnGpioPort, kBtEnGpioPin,
+                                   &before, &after) == Status::Ok);
+  assert(before.accessible && before.outVal == 0U && before.outCtrl == kGpioOutputFloatedBit);
+  assert((after.outVal & kGpioOutputHighBit) != 0U);
+  assert((after.outCtrl & kGpioOutputFloatedBit) == 0U);
+  assert((after.enCfg & (kGpioEnableBit | kGpioOutBit)) == (kGpioEnableBit | kGpioOutBit));
+  assert(gpio.writes == 3U);
+
+  // 4. Firewall-locked GPIO refuses writes cleanly!
+  gpio.forbidWrites = true;
+  sec.words[(secOff + kGpioScrOff) / 4U] = kGpioScrSecWen; // write locked
+  assert(enableTegraGpioOutputHigh(sec.io(), gpio.io(),
+                                   kBtEnGpioBank, kBtEnGpioPort, kBtEnGpioPin,
+                                   &before, &after) == Status::Unsupported);
+  assert(!before.accessible);
+}
+
 } // namespace
 
 int main() {
@@ -364,6 +536,8 @@ int main() {
   testMailboxProtocol();
   testXhciAndPadctlReadOnly();
   testSmmuBypassAndRaceRetry();
-  puts("test_usb_xhci: PASS (7 suites)");
+  testSecondaryInterrupterDrain();
+  testBluetoothGpioAndPinmux();
+  puts("test_usb_xhci: PASS (9 suites)");
   return 0;
 }

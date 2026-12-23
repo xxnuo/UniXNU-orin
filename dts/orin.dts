@@ -7,6 +7,17 @@
 	model = "NVIDIA Jetson AGX Orin 64GB Developer Kit";
 	compatible = "nvidia,p3737-0000+p3701-0005", "nvidia,tegra234";
 
+	// Export /arm-io/bluetooth so macOS 27.3 bluetoothd (Type-0 H4 adapter over
+	// /dev/cu.BLTH, UniXNU/QcaBluetooth) discovers the onboard RTL8852BE radio.
+	bluetooth {
+		device_type = "bluetooth";
+		compatible = "realtek,rtl8852be-bt";
+		unixnu,adt-name = "bluetooth";
+		transport-encoding = <1>;
+		transport-speed = <3200000>;
+		status = "okay";
+	};
+
 	// UniXNU scripts/unixnu/devicetree.py requires exactly one enabled /memory
 	// node with a single contiguous (base, size) range for ADT handoff.
 	// 60 GiB aligned subset of live Phase 1 UEFI conv-ram:

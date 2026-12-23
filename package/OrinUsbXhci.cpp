@@ -62,6 +62,8 @@ volatile uint32_t orin_usb_xhci_irq_count = 0;
 volatile uint32_t orin_usb_sec_polls = 0;
 volatile uint32_t orin_usb_sec_progress = 0;
 volatile uint32_t orin_usb_sec_drains = 0;
+volatile uint32_t orin_usb_sec_ip_clears = 0;
+volatile uint32_t orin_usb_sec_skips = 0;
 volatile uint32_t orin_usb_db_cmd = 0;
 volatile uint32_t orin_usb_db_ep = 0;
 IOService *volatile orin_usb_xhci_controller = nullptr;
@@ -151,6 +153,7 @@ struct WorkerArgs {
   bool allowSmmuBypass;
   bool initPadctl;
   bool pgReset;
+  bool enableBtGpio;
   bool runSelftest;
   bool verboseDiag;
   uint32_t falconClockKhz;
@@ -174,6 +177,71 @@ void dmaCleanInv(const void *ptr, size_t len) {
 
 void delayUsCallback(void *, uint32_t us) {
   IODelay(us);
+}
+
+// Inspect PH.04 (VDD_3V3_PCIE) read-only and, when enableWrite is true,
+// configure spi5_mosi_pac2 pinmux + drive PAC.02 (bluetooth_en) HIGH so the
+// onboard M.2 Key-E Realtek RTL8852BE USB Bluetooth radio (13d3:3570) powers
+// up on usb2-1 (xHCI port[6]). Strictly read-only when enableWrite is false.
+void configureBluetoothEnableGpio(bool enableWrite) {
+  MmIoWindow gpioSec, gpioCtrl, pinmux;
+  if (!gpioSec.open(kTegraGpioMainSecBase, kTegraGpioMainSecSize) ||
+      !gpioCtrl.open(kTegraGpioMainBase, kTegraGpioMainSize) ||
+      !pinmux.open(kTegraPinmuxPac2PageBase, kTegraPinmuxPac2PageSize)) {
+    USB_LOG("bt_en gpio/pinmux map failed\n");
+    gpioSec.close();
+    gpioCtrl.close();
+    pinmux.close();
+    return;
+  }
+
+  TegraGpioState pcie3v3 = {};
+  const Status pcieSt = readTegraGpioState(
+      gpioSec.io(), gpioCtrl.io(), kPcie3v3GpioBank, kPcie3v3GpioPort, kPcie3v3GpioPin, &pcie3v3);
+  USB_LOG("vdd_3v3_pcie(PH.04) st=%u acc=%u en=0x%x octl=0x%x oval=0x%x in=%u\n",
+          static_cast<unsigned>(pcieSt), pcie3v3.accessible ? 1U : 0U,
+          pcie3v3.enCfg, pcie3v3.outCtrl, pcie3v3.outVal, pcie3v3.input & 1U);
+
+  uint32_t pmxBefore = 0U;
+  const bool pmxOk = (MmIoWindow::read32Fn(&pinmux, kTegraPinmuxPac2Offset, &pmxBefore) == 0);
+  if (!enableWrite) {
+    TegraGpioState btRo = {};
+    const Status btSt = readTegraGpioState(
+        gpioSec.io(), gpioCtrl.io(), kBtEnGpioBank, kBtEnGpioPort, kBtEnGpioPin, &btRo);
+    USB_LOG("bt_en(PAC.02) ro st=%u acc=%u pmx=0x%x vm=0x%x scr=0x%x en=0x%x octl=0x%x oval=0x%x in=%u\n",
+            static_cast<unsigned>(btSt), btRo.accessible ? 1U : 0U,
+            pmxOk ? pmxBefore : 0xffffffffU, btRo.vm, btRo.scr,
+            btRo.enCfg, btRo.outCtrl, btRo.outVal, btRo.input & 1U);
+    gpioSec.close();
+    gpioCtrl.close();
+    pinmux.close();
+    return;
+  }
+
+  uint32_t pmxAfter = pmxBefore;
+  if (pmxOk && pmxBefore != 0xffffffffU) {
+    const uint32_t desiredPmx = planPinmuxGpioOutput(pmxBefore);
+    if (desiredPmx != pmxBefore) {
+      MmIoWindow::write32Fn(&pinmux, kTegraPinmuxPac2Offset, desiredPmx);
+      MmIoWindow::read32Fn(&pinmux, kTegraPinmuxPac2Offset, &pmxAfter);
+    }
+  }
+
+  TegraGpioState btBefore = {}, btAfter = {};
+  const Status btSt = enableTegraGpioOutputHigh(
+      gpioSec.io(), gpioCtrl.io(), kBtEnGpioBank, kBtEnGpioPort, kBtEnGpioPin,
+      &btBefore, &btAfter);
+  USB_LOG("bt_en(PAC.02) set-hi st=%u pmx=0x%x->0x%x vm=0x%x scr=0x%x en=0x%x->0x%x octl=0x%x->0x%x oval=0x%x->0x%x in=%u->%u\n",
+          static_cast<unsigned>(btSt), pmxBefore, pmxAfter,
+          btBefore.vm, btBefore.scr,
+          btBefore.enCfg, btAfter.enCfg,
+          btBefore.outCtrl, btAfter.outCtrl,
+          btBefore.outVal, btAfter.outVal,
+          btBefore.input & 1U, btAfter.input & 1U);
+
+  gpioSec.close();
+  gpioCtrl.close();
+  pinmux.close();
 }
 
 bool setUsb2TrkClock(bool enable) {
@@ -981,10 +1049,10 @@ void logSnapshot(const char *tag, const XhciSnapshot &xhci, bool xhciOk,
   USB_LOG("%s fpci cfg1=0x%x cfg4=0x%x cfg7=0x%x axi=0x%x bar2 mbox_cmd=0x%x owner=%u smi=0x%x\n",
           tag, cfg1, cfg4, cfg7, axiCfg, mboxCmd, mboxOwner, smiIntr);
   if (padOk) {
-    USB_LOG("%s padctl mux=0x%x u2cap=0x%x sscap=0x%x elpg=0x%x/0x%x vbus_id=0x%x vbus_oc=0x%x u2_oc=0x%x oc_det=0x%x bias=0x%x/0x%x\n",
-            tag, pad.usb2PadMux, pad.usb2PortCap, pad.ssPortCap, pad.elpgProgram,
-            pad.elpgProgram1, pad.vbusId, pad.vbusOcMap, pad.usb2OcMap, pad.ocDet,
-            pad.biasCtl0, pad.biasCtl1);
+    USB_LOG("%s padctl mux=0x%x u2cap=0x%x sscap=0x%x ss_cfg=0x%x elpg=0x%x/0x%x vbus_id=0x%x vbus_oc=0x%x u2_oc=0x%x oc_det=0x%x bias=0x%x/0x%x\n",
+            tag, pad.usb2PadMux, pad.usb2PortCap, pad.ssPortCap, pad.ssPortCfg,
+            pad.elpgProgram, pad.elpgProgram1, pad.vbusId, pad.vbusOcMap,
+            pad.usb2OcMap, pad.ocDet, pad.biasCtl0, pad.biasCtl1);
     for (uint32_t i = 0; i < kPadctlPortCount; ++i) {
       USB_LOG("%s u2[%u] host=%u bat1=0x%x otg0=0x%x otg1=0x%x ao=0x%x/0x%x\n",
               tag, i, isUsb2PortHost(pad, i) ? 1U : 0U, pad.batChrgCtl1[i],
@@ -1085,10 +1153,11 @@ void logPostStartDiag(IOService *controller, bool verbose) {
   }
 
   const unsigned pmTreeOn = (&armdt_platform_pm_tree && armdt_platform_pm_tree != 0U) ? 1U : 0U;
-  USB_LOG("post ctrl pwr=%lu/%lu open=%u children=%u f544=%u mp550=%u hcs634=0x%08x irq=%u pm_tree=%u sec=(polls=%u prog=%u drains=%u db=%u/%u) mrx=%u mtx=%u hang=%u\n",
+  USB_LOG("post ctrl pwr=%lu/%lu open=%u children=%u f544=%u mp550=%u hcs634=0x%08x irq=%u pm_tree=%u sec=(polls=%u prog=%u drains=%u ip=%u skip=%u db=%u/%u) mrx=%u mtx=%u hang=%u\n",
           pwrState, nubPwr, provOpen, childCount, unsigned(flag544), maxPorts550, hcs634,
           orin_usb_xhci_irq_count, pmTreeOn,
-          orin_usb_sec_polls, orin_usb_sec_progress, orin_usb_sec_drains,
+          orin_usb_sec_polls, orin_usb_sec_progress, orin_usb_sec_drains, orin_usb_sec_ip_clears,
+          orin_usb_sec_skips,
           orin_usb_db_cmd, orin_usb_db_ep,
           orin_usb_mbox_rx_count, orin_usb_mbox_tx_count, orin_usb_mbox_hang_count);
   if (!verbose) return;
@@ -1365,6 +1434,7 @@ class OrinUsbXhci : public AppleUSBXHCI {
   volatile uint64_t fLastDbAbs = 0;
   uint64_t fLastActivityAbs = 0;
   uint64_t fIdleWindowAbs = 0;
+  uint32_t fLastPolledDbCount = 0;
 
   static bool secondaryIsoFilter(OSObject *owner, IOFilterInterruptEventSource *) {
     auto *host = static_cast<OrinUsbXhci *>(owner);
@@ -1402,56 +1472,86 @@ class OrinUsbXhci : public AppleUSBXHCI {
       const uint64_t latest = dbAbs > host->fLastActivityAbs ? dbAbs : host->fLastActivityAbs;
       const bool fast = (latest != 0ULL && now >= latest && (now - latest) < host->fIdleWindowAbs);
       if (fast) {
-        timer->setTimeoutUS(100);
+        timer->setTimeoutUS(kXhciSecActivePollUs);
       } else {
-        timer->setTimeoutMS(4);
+        timer->setTimeoutUS(kXhciSecIdlePollUs);
       }
     }
   }
 
   bool serviceSecondaryInterrupts() {
-    const volatile uint32_t *regs = fHcdBase;
+    volatile uint32_t *regs = fHcdBase;
     if (isInactive() || !regs || getPowerState() != kUsbHostPowerStateOn) {
       return false;
     }
-    __atomic_fetch_add(&orin_usb_sec_polls, 1U, __ATOMIC_RELAXED);
+    const uint32_t pollIdx = __atomic_fetch_add(&orin_usb_sec_polls, 1U, __ATOMIC_RELAXED);
     const uint32_t rtsOff = regs[kXhciRtsOff / 4] & ~31U;
     const uint32_t maxIntrs = (regs[kXhciHcsParams1 / 4] >> 8) & 0x7ffU;
     if (rtsOff < 0x20U || rtsOff > kXusbHcdSize - 0x80U || maxIntrs < 2U) {
       return false;
     }
-    const volatile uint32_t *ir1 = regs + (rtsOff + 0x40U) / 4;
-    const volatile uint32_t *ir2 = regs + (rtsOff + 0x60U) / 4;
+    volatile uint32_t *ir1 = regs + (rtsOff + 0x40U) / 4;
+    volatile uint32_t *ir2 = regs + (rtsOff + 0x60U) / 4;
     const bool normalReady = (ir1[2] & 0xffffU) != 0U;
     const bool isoReady = (maxIntrs > 2U) && ((ir2[2] & 0xffffU) != 0U);
-    const uint64_t normalBefore =
-        normalReady ? splitRead64(const_cast<const uint32_t *>(ir1), kXhciIrErdp) : 0ULL;
     const uint64_t isoBefore =
         isoReady ? splitRead64(const_cast<const uint32_t *>(ir2), kXhciIrErdp) : 0ULL;
 
-    // Tegra234 routes one host SPI (INTID 195) to interrupter 0. Service
-    // interrupters 1 (normal) and 2 (isochronous) on the xHCI work loop.
-    if (isoReady && fSecondaryIsoSource) {
-      AppleUSBXHCI::isochronousInterrupt(fSecondaryIsoSource, 0);
+    const uint32_t dbCount = __atomic_load_n(&orin_usb_db_cmd, __ATOMIC_RELAXED) +
+                             __atomic_load_n(&orin_usb_db_ep, __ATOMIC_RELAXED);
+    const bool dbChanged = (dbCount != fLastPolledDbCount);
+    if (dbChanged) {
+      fLastPolledDbCount = dbCount;
     }
-    if (normalReady) {
-      uint64_t passBefore = normalBefore;
-      for (uint32_t pass = 0U; pass < 16U; ++pass) {
-        AppleUSBXHCI::ioInterrupt(nullptr, 0);
-        const uint64_t passAfter = splitRead64(const_cast<const uint32_t *>(ir1), kXhciIrErdp);
-        if (((passBefore ^ passAfter) & ~15ULL) == 0ULL && (ir1[0] & 1U) == 0U) {
-          break;
+    const bool safetyCheck = dbChanged || ((pollIdx & kXhciSecSafetyCheckMask) == 0U);
+
+    // Tegra234 routes one host SPI (INTID 195) to interrupter 0. Service
+    // interrupters 1 (normal) and 2 (isochronous) on the xHCI work loop,
+    // skipping idle handler calls when both IMAN.IP and ERDP.EHB are clear
+    // (with a periodic + post-doorbell safety check), clearing RW1C IMAN.IP
+    // before draining, and stopping immediately when ERDP does not advance.
+    bool isoRan = false;
+    if (isoReady && fSecondaryIsoSource) {
+      const uint32_t ir2Iman = ir2[kXhciIrIman / 4U];
+      if (secondaryInterrupterHasPending(ir2Iman, isoBefore)) {
+        if ((ir2Iman & kXhciImanIp) != 0U) {
+          ir2[kXhciIrIman / 4U] = ir2Iman;
+          fullBarrier();
+          __atomic_fetch_add(&orin_usb_sec_ip_clears, 1U, __ATOMIC_RELAXED);
         }
-        __atomic_fetch_add(&orin_usb_sec_drains, 1U, __ATOMIC_RELAXED);
-        passBefore = passAfter;
+        AppleUSBXHCI::isochronousInterrupt(fSecondaryIsoSource, 0);
+        isoRan = true;
       }
     }
-    const uint64_t normalAfter =
-        normalReady ? splitRead64(const_cast<const uint32_t *>(ir1), kXhciIrErdp) : 0ULL;
+    bool normalProgressed = false;
+    if (normalReady) {
+      const SecondaryDrainResult res = drainSecondaryInterrupter(
+          kXhciSecMaxPasses,
+          [ir1]() -> uint32_t { return ir1[kXhciIrIman / 4U]; },
+          [ir1](uint32_t v) {
+            ir1[kXhciIrIman / 4U] = v;
+            fullBarrier();
+          },
+          [ir1]() -> uint64_t {
+            return splitRead64(const_cast<const uint32_t *>(ir1), kXhciIrErdp);
+          },
+          [this]() { AppleUSBXHCI::ioInterrupt(nullptr, 0); },
+          safetyCheck);
+      if (res.skipped) {
+        __atomic_fetch_add(&orin_usb_sec_skips, 1U, __ATOMIC_RELAXED);
+      }
+      if (res.drains != 0U) {
+        __atomic_fetch_add(&orin_usb_sec_drains, res.drains, __ATOMIC_RELAXED);
+      }
+      if (res.ipClears != 0U) {
+        __atomic_fetch_add(&orin_usb_sec_ip_clears, res.ipClears, __ATOMIC_RELAXED);
+      }
+      normalProgressed = res.progressed;
+    }
     const uint64_t isoAfter =
-        isoReady ? splitRead64(const_cast<const uint32_t *>(ir2), kXhciIrErdp) : 0ULL;
-    const bool progressed = (((normalBefore ^ normalAfter) & ~15ULL) != 0ULL) ||
-                            (((isoBefore ^ isoAfter) & ~15ULL) != 0ULL);
+        isoRan ? splitRead64(const_cast<const uint32_t *>(ir2), kXhciIrErdp) : isoBefore;
+    const bool progressed =
+        normalProgressed || (((isoBefore ^ isoAfter) & kXhciErdpAddrMask) != 0ULL);
     if (progressed) {
       __atomic_fetch_add(&orin_usb_sec_progress, 1U, __ATOMIC_RELAXED);
     }
@@ -1519,8 +1619,9 @@ public:
       return false;
     }
     __atomic_store_n(&fSecAttached, 1U, __ATOMIC_RELEASE);
-    fSecondaryTimer->setTimeoutMS(4);
-    USB_LOG("secondary interrupters (IR1/IR2) attached\n");
+    fSecondaryTimer->setTimeoutUS(kXhciSecIdlePollUs);
+    USB_LOG("secondary interrupters (IR1/IR2) attached (active=%uus idle=%uus)\n",
+            kXhciSecActivePollUs, kXhciSecIdlePollUs);
     return true;
   }
 
@@ -1659,7 +1760,9 @@ public:
 
   IOService *XHCI_CREATE_PORT(void *cap, uint32_t portNum, uint32_t portIdx) override {
     IOService *port = AppleUSBXHCI::XHCI_CREATE_PORT(cap, portNum, portIdx);
-    if (port != nullptr) {
+    // Apply Tegra234 USB 2.0 reset-coalescing timing ONLY to USB 2.0 ports so
+    // USB 3.x SuperSpeed ports (AppleUSB30XHCIPort) keep native SS reset timing.
+    if (port != nullptr && port->metaCast("AppleUSB20XHCIPort") != nullptr) {
       if (OSData *timing = OSData::withBytes(&kOrinUsb2PortTiming, sizeof(kOrinUsb2PortTiming))) {
         port->setProperty("port-timing", timing);
         timing->release();
@@ -1710,6 +1813,11 @@ void usbWorker(void *, wait_result_t) {
   if (gArgs.falconClockKhz == 0U) {
     gArgs.falconClockKhz = detectedFalcKhz;
   }
+
+  // Inspect VDD_3V3_PCIE (PH.04) and, when bringing up host mode, assert
+  // bluetooth_en (PAC.02) early so M.2 Key-E RTL8852BE BT (13d3:3570) powers
+  // up on usb2-1 (port[6]) before AppleUSBXHCI enumerates ports.
+  configureBluetoothEnableGpio(gArgs.enableHost && gArgs.enableBtGpio);
 
   MmIoWindow hcd, fpci, bar2, padctl, ao, smmu, smmu1;
   if (!hcd.open(kXusbHcdBase, kXusbHcdSize) ||
@@ -2020,6 +2128,8 @@ extern "C" void orin_usb_xhci_probe(void) {
   PE_parse_boot_argn("orin-usb-padctl-init", &initPadctl, sizeof(initPadctl));
   unsigned pgReset = 1U;
   PE_parse_boot_argn("orin-usb-pg-reset", &pgReset, sizeof(pgReset));
+  unsigned enableBtGpio = 1U;
+  PE_parse_boot_argn("orin-usb-bt-en", &enableBtGpio, sizeof(enableBtGpio));
   unsigned runSelftest = 0U;
   PE_parse_boot_argn("orin-usb-selftest", &runSelftest, sizeof(runSelftest));
   unsigned verboseDiag = 0U;
@@ -2031,6 +2141,7 @@ extern "C" void orin_usb_xhci_probe(void) {
   gArgs.allowSmmuBypass = (allowBypass != 0U);
   gArgs.initPadctl = (initPadctl != 0U);
   gArgs.pgReset = (pgReset != 0U);
+  gArgs.enableBtGpio = (enableBtGpio != 0U);
   gArgs.runSelftest = (runSelftest == 1U);
   gArgs.verboseDiag = (verboseDiag == 1U);
   gArgs.falconClockKhz = falcKhz;

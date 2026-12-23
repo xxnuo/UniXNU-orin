@@ -63,6 +63,21 @@ def find_tegra_bpmp_dir(unixnu=None):
     raise SystemExit('build-orin-board-services.py: UniXNU-tegra234-common/kits/Tegra234Platform not found')
 
 
+def find_qca_bt_dir(unixnu=None):
+    candidates = []
+    env_dir = os.environ.get('QCA_BLUETOOTH_DIR')
+    if env_dir:
+        candidates.append(Path(env_dir))
+    if unixnu is not None:
+        candidates.append(Path(unixnu).resolve() / 'drivers/QcaBluetooth')
+    for parent in (ROOT, *ROOT.parents):
+        candidates.extend([parent / 'drivers/QcaBluetooth', parent / 'QcaBluetooth'])
+    for p in candidates:
+        if (p / 'src/qbt_tty.c').is_file() and (p / 'include/qbt_transport.h').is_file():
+            return p
+    raise SystemExit('build-orin-board-services.py: QcaBluetooth (src/qbt_tty.c) not found; set QCA_BLUETOOTH_DIR')
+
+
 def macho(data):
     magic, cpu, _, _, count = struct.unpack_from('<5I', data)
     require(magic == 0xfeedfacf and cpu == 0x100000c, 'Expected arm64 Mach-O object')
@@ -138,6 +153,30 @@ def compile_cpp(record, src, dst, extra=()):
         '-Wno-c99-designator', '-Wno-reorder-init-list',
         '-Wno-deprecated-enum-enum-conversion',
         '-I', str(ROOT / '.cache/xnu-work/osfmk'),
+        *extra,
+    ]
+    run(cmd, cwd=record['directory'])
+
+
+def compile_bsd_c(record, src, dst, extra=()):
+    cmd, args, i = [], record['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == record['file']:
+            cmd.append(str(src))
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    cmd += [
+        '-Os', '-Wall', '-Wextra', '-Werror',
+        '-Wno-unused-parameter', '-Wno-sign-compare',
         *extra,
     ]
     run(cmd, cwd=record['directory'])
@@ -306,11 +345,32 @@ def main():
 
     # 3. OrinPlatformMisc (Tegra234 RTC wall clock helper).
     misc_obj = out / 'OrinPlatformMisc.o'
-    compile_cpp(record, kits / 'OrinPlatformMisc.cpp', misc_obj, ('-I', str(kits)))
+    compile_cpp(record, kits / 'OrinPlatformMisc.cpp', misc_obj, ('-I', str(kits), '-I', str(bpmp_dir)))
+
+    # 4. OrinWifiProbe (Phase 1 read-only PCIe C5 + SMMU SID 0x14 + RTL8852BE probe).
+    wifi_probe_obj = out / 'OrinWifiProbe.o'
+    compile_cpp(record, kits / 'OrinWifiProbe.cpp', wifi_probe_obj, ('-I', str(kits), '-I', str(bpmp_dir)))
+
+    # 5. OrinBuiltinBootArgs (static kernel-only PE_builtin_boot_args[]).
+    bargs_obj = out / 'OrinBuiltinBootArgs.o'
+    compile_cpp(record, kits / 'OrinBuiltinBootArgs.cpp', bargs_obj, ('-I', str(kits)))
+
+    # 6. OrinBluetoothHost (/dev/rtkbt_host <-> QcaBluetooth qbt_tty.c /dev/cu.BLTH).
+    qca_bt_dir = find_qca_bt_dir()
+    bsd_record = json.loads(
+        (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json')
+        .read_text().strip().rstrip(',')
+    )
+    qbt_tty_obj = out / 'qbt_tty.o'
+    bt_host_obj = out / 'OrinBluetoothHost.o'
+    bt_inc = ('-I', str(kits), '-I', str(qca_bt_dir / 'include'))
+    compile_bsd_c(bsd_record, qca_bt_dir / 'src/qbt_tty.c', qbt_tty_obj, bt_inc)
+    compile_bsd_c(bsd_record, kits / 'OrinBluetoothHost.c', bt_host_obj, bt_inc)
 
     archive = out / 'libOrinBoardServices.a'
     archive.unlink(missing_ok=True)
-    objects = [ks_obj, keyevents_late, eth_late, eth_out / 'eth-bindings.o', eth_out / 'eth-addresses.o', misc_obj]
+    objects = [ks_obj, keyevents_late, eth_late, eth_out / 'eth-bindings.o', eth_out / 'eth-addresses.o',
+               misc_obj, wifi_probe_obj, bargs_obj, qbt_tty_obj, bt_host_obj]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     report = {
         'archive': str(archive),
@@ -318,13 +378,19 @@ def main():
         'ethernet_bindings': len(eth_used),
         'ethernet_slots': len(eth_slots),
         'source_sha256': {
-            str(p.relative_to(ROOT)): sha256_file(p)
+            (str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else str(p)): sha256_file(p)
             for p in (
                 kits / 'OrinKeyStore.cpp',
                 kits / 'OrinEthernet.cpp',
                 kits / 'OrinRtl8125.h',
                 kits / 'OrinPlatformMisc.cpp',
                 kits / 'OrinPlatformMisc.h',
+                kits / 'OrinWifiProbe.cpp',
+                kits / 'OrinWifiRtw89.h',
+                kits / 'OrinBuiltinBootArgs.cpp',
+                kits / 'OrinBluetoothHost.c',
+                kits / 'OrinBluetoothIoctl.h',
+                qca_bt_dir / 'src/qbt_tty.c',
                 ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
                 ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
                 ROOT / 'scripts' / eth_abi_path.name,

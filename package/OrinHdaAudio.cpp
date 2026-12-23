@@ -510,42 +510,38 @@ void pumpThreadMain(void *, wait_result_t) {
             if (gHda.sinkReady && gHda.pcmDmaCpu && gHda.cblBytes > 0U) {
                 const uint32_t lpib = hdaRead32(&gHda, streamRegOffset(gHda.bus.sdoIndex, kSdLpib));
                 gHda.ctrl->hw_lpib = lpib;
-                const uint32_t advBytes = lpibAdvanceBytes(gHda.lastLpib, lpib, gHda.cblBytes);
                 gHda.lastLpib = lpib;
-                const uint32_t periodBytes = ORIN_AUDIO_PERIOD_FRAMES * ORIN_AUDIO_FRAME_BYTES;
-                // Keep ~2 periods queued ahead of HW LPIB.
-                const uint32_t aheadBytes = lpibAdvanceBytes(lpib, gHda.writeCursorBytes, gHda.cblBytes);
-                const uint32_t targetAhead = periodBytes * 2U;
-                if (aheadBytes < targetAhead || advBytes > 0U) {
-                    const uint32_t needBytes = (aheadBytes < targetAhead)
-                                                   ? (targetAhead - aheadBytes) : 0U;
-                    const uint32_t frames = needBytes / ORIN_AUDIO_FRAME_BYTES;
-                    if (frames > 0U) {
-                        const uint64_t written = __atomic_load_n(&gHda.ctrl->out_written, __ATOMIC_ACQUIRE);
-                        const bool muted = (__atomic_load_n(&gHda.ctrl->state, __ATOMIC_ACQUIRE) &
-                                            OrinAudioStateOutputMuted) != 0U;
-                        const uint64_t avail = (written > gHda.playFrame) ? (written - gHda.playFrame) : 0ULL;
-                        if (avail == 0ULL) {
-                            __atomic_fetch_add(&gHda.ctrl->out_underruns, 1U, __ATOMIC_RELAXED);
-                        }
-                        const uint32_t take = (frames < ORIN_AUDIO_RING_FRAMES) ? frames : ORIN_AUDIO_RING_FRAMES;
-                        copyAndClearRingFrames(gHda.ring, ORIN_AUDIO_RING_FRAMES, gHda.playFrame,
-                                               gHda.pcmDmaCpu, gHda.writeCursorBytes, gHda.cblBytes,
-                                               take, muted);
-                        const uint32_t bytesCopied = take * ORIN_AUDIO_FRAME_BYTES;
-                        if (gHda.writeCursorBytes + bytesCopied <= gHda.cblBytes) {
-                            cacheCleanInv(reinterpret_cast<uint8_t *>(gHda.pcmDmaCpu) + gHda.writeCursorBytes,
-                                          bytesCopied);
-                        } else {
-                            const uint32_t first = gHda.cblBytes - gHda.writeCursorBytes;
-                            cacheCleanInv(reinterpret_cast<uint8_t *>(gHda.pcmDmaCpu) + gHda.writeCursorBytes, first);
-                            cacheCleanInv(gHda.pcmDmaCpu, bytesCopied - first);
-                        }
-                        gHda.writeCursorBytes = (gHda.writeCursorBytes + bytesCopied) % gHda.cblBytes;
-                        gHda.playFrame += take;
-                        __atomic_store_n(&gHda.ctrl->out_consumed, gHda.playFrame, __ATOMIC_RELEASE);
-                        __atomic_store_n(&gHda.ctrl->out_frames, gHda.playFrame, __ATOMIC_RELEASE);
+                const uint32_t targetAhead = ORIN_AUDIO_PERIOD_FRAMES * 2U * ORIN_AUDIO_FRAME_BYTES;
+                uint32_t startCursor = gHda.writeCursorBytes;
+                uint32_t take = 0U;
+                bool overrun = false;
+                if (planDmaRefill(lpib, gHda.writeCursorBytes, gHda.cblBytes, targetAhead,
+                                  ORIN_AUDIO_RING_FRAMES, &startCursor, &take, &overrun) &&
+                    take > 0U) {
+                    const uint64_t written = __atomic_load_n(&gHda.ctrl->out_written, __ATOMIC_ACQUIRE);
+                    const bool muted = (__atomic_load_n(&gHda.ctrl->state, __ATOMIC_ACQUIRE) &
+                                        OrinAudioStateOutputMuted) != 0U;
+                    const uint64_t avail = (written > gHda.playFrame) ? (written - gHda.playFrame) : 0ULL;
+                    if (overrun || (written > 0ULL && avail < take)) {
+                        __atomic_fetch_add(&gHda.ctrl->out_underruns, 1U, __ATOMIC_RELAXED);
                     }
+                    gHda.writeCursorBytes = startCursor;
+                    copyAndClearRingFrames(gHda.ring, ORIN_AUDIO_RING_FRAMES, gHda.playFrame,
+                                           gHda.pcmDmaCpu, gHda.writeCursorBytes, gHda.cblBytes,
+                                           take, muted);
+                    const uint32_t bytesCopied = take * ORIN_AUDIO_FRAME_BYTES;
+                    if (gHda.writeCursorBytes + bytesCopied <= gHda.cblBytes) {
+                        cacheCleanInv(reinterpret_cast<uint8_t *>(gHda.pcmDmaCpu) + gHda.writeCursorBytes,
+                                      bytesCopied);
+                    } else {
+                        const uint32_t first = gHda.cblBytes - gHda.writeCursorBytes;
+                        cacheCleanInv(reinterpret_cast<uint8_t *>(gHda.pcmDmaCpu) + gHda.writeCursorBytes, first);
+                        cacheCleanInv(gHda.pcmDmaCpu, bytesCopied - first);
+                    }
+                    gHda.writeCursorBytes = (gHda.writeCursorBytes + bytesCopied) % gHda.cblBytes;
+                    gHda.playFrame += take;
+                    __atomic_store_n(&gHda.ctrl->out_consumed, gHda.playFrame, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gHda.ctrl->out_frames, gHda.playFrame, __ATOMIC_RELEASE);
                 }
             } else {
                 // Silent fallback: drain & clear ring on host-clock timeline.
@@ -588,7 +584,23 @@ void startOutputLocked() {
     if (gHda.sinkReady && gHda.pcmDmaCpu && gHda.cblBytes > 0U) {
         memset(gHda.pcmDmaCpu, 0, gHda.cblBytes);
         cacheCleanInv(gHda.pcmDmaCpu, gHda.cblBytes);
-        gHda.writeCursorBytes = (ORIN_AUDIO_PERIOD_FRAMES * 2U * ORIN_AUDIO_FRAME_BYTES) % gHda.cblBytes;
+        // Reset stream descriptor so stop/start cycles (e.g. consecutive afplay runs)
+        // always restart with HW LPIB=0 instead of a stale offset.
+        const Status rstSt = setupOutputStream(
+            gHda.bus, kDefaultStreamTag, kFmt48k2ch16b,
+            gHda.hwCtrlPhys + kBdlOffset, gHda.bdlEntries, gHda.cblBytes);
+        const uint32_t targetAhead = ORIN_AUDIO_PERIOD_FRAMES * 2U * ORIN_AUDIO_FRAME_BYTES;
+        if (rstSt == Status::Ok) {
+            gHda.lastLpib = 0U;
+            gHda.writeCursorBytes = targetAhead % gHda.cblBytes;
+        } else {
+            const uint32_t curLpib = hdaRead32(&gHda, streamRegOffset(gHda.bus.sdoIndex, kSdLpib)) % gHda.cblBytes;
+            const uint32_t aligned = (curLpib + ORIN_AUDIO_FRAME_BYTES - 1U) & ~(ORIN_AUDIO_FRAME_BYTES - 1U);
+            gHda.lastLpib = curLpib;
+            gHda.writeCursorBytes = (aligned + targetAhead) % gHda.cblBytes;
+            HDA_LOG("OrinHdaAudio: stream reset fallback (%d), anchor lpib=%u cursor=%u\n",
+                    static_cast<int>(rstSt), curLpib, gHda.writeCursorBytes);
+        }
         startOutputStream(gHda.bus);
     }
     gHda.running = true;

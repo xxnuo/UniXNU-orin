@@ -356,6 +356,33 @@ void testBdlAndRingMath() {
     assert(lpibAdvanceBytes(61440U, 2048U, 65536U) == 6144U);
     assert(lpibAdvanceBytes(1024U, 1024U, 65536U) == 0U);
 
+    // DMA refill planning: steady state, wrap-around, already full, and late-wake overrun.
+    {
+        uint32_t startCur = 0U, frames = 0U;
+        bool overrun = false;
+        // Normal refill: 960 B consumed from 8192 B target ahead.
+        assert(planDmaRefill(960U, 8192U, 65536U, 8192U, ORIN_AUDIO_RING_FRAMES,
+                             &startCur, &frames, &overrun));
+        assert(!overrun && startCur == 8192U && frames == 240U);
+        // Wrap-around ahead (63488 -> 4096 = 6144 B ahead, need 2048 B = 512 frames).
+        assert(planDmaRefill(63488U, 4096U, 65536U, 8192U, ORIN_AUDIO_RING_FRAMES,
+                             &startCur, &frames, &overrun));
+        assert(!overrun && startCur == 4096U && frames == 512U);
+        // Already full (8192 B ahead).
+        assert(planDmaRefill(0U, 8192U, 65536U, 8192U, ORIN_AUDIO_RING_FRAMES,
+                             &startCur, &frames, &overrun));
+        assert(!overrun && frames == 0U);
+        // Late-wake overrun: HW LPIB overtook cursor (lpib=10242, cursor=8192 -> ahead=63486 > 32768).
+        assert(planDmaRefill(10242U, 8192U, 65536U, 8192U, ORIN_AUDIO_RING_FRAMES,
+                             &startCur, &frames, &overrun));
+        assert(overrun && startCur == 10244U && frames == 2048U);
+        // Invalid args rejected.
+        assert(!planDmaRefill(0U, 0U, 0U, 8192U, ORIN_AUDIO_RING_FRAMES,
+                              &startCur, &frames, &overrun));
+        assert(!planDmaRefill(0U, 0U, 65536U, 8192U, 0U,
+                              &startCur, &frames, &overrun));
+    }
+
     // Ring copy clears consumed frames and wraps cleanly.
     std::vector<int16_t> ring(ORIN_AUDIO_RING_FRAMES * 2U, 0);
     std::vector<int16_t> dma(ORIN_AUDIO_RING_FRAMES * 2U, -1);

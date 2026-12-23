@@ -27,6 +27,58 @@ static constexpr uint64_t kXusbPadctlSize = 0x00020000ULL; // 128 KiB
 static constexpr uint64_t kXusbPadctlAoBase = 0x03540000ULL;
 static constexpr uint64_t kXusbPadctlAoSize = 0x00010000ULL; // 64 KiB
 
+// Tegra234 Main GPIO (gpio@2200000: reg-names = "security", "gpio") and
+// pinmux (pinmux@2430000, spi5_mosi_pac2 @ +0x18050 -> phys 0x02448050).
+// Verified against live Orin DT (p3737-0000+p3701-0005), gpio-tegra186.c,
+// and pinctrl-tegra234.c.
+static constexpr uint64_t kTegraGpioMainSecBase = 0x02200000ULL;
+static constexpr uint64_t kTegraGpioMainSecSize = 0x00010000ULL; // 64 KiB
+static constexpr uint64_t kTegraGpioMainBase = 0x02210000ULL;
+static constexpr uint64_t kTegraGpioMainSize = 0x00010000ULL; // 64 KiB
+static constexpr uint64_t kTegraPinmuxPac2PageBase = 0x02448000ULL;
+static constexpr uint64_t kTegraPinmuxPac2PageSize = 0x00004000ULL; // 16 KiB page
+static constexpr uint32_t kTegraPinmuxPac2Offset = 0x0050U;         // 0x02430000 + 0x18050
+
+// Live Orin DT gpio@2200000/bluetooth_en hog: TEGRA234_MAIN_GPIO(AC, 2) = 0xa2 (output-high).
+// gpio-tegra186.c: TEGRA234_MAIN_GPIO_PORT(AC, bank=0, port=1, pins=8).
+static constexpr uint32_t kBtEnGpioBank = 0U;
+static constexpr uint32_t kBtEnGpioPort = 1U;
+static constexpr uint32_t kBtEnGpioPin = 2U;
+
+// Live Orin DT regulator-vdd-3v3-pcie (VDD_3V3_PCIE): TEGRA234_MAIN_GPIO(H, 4) = 0x3c.
+// gpio-tegra186.c: TEGRA234_MAIN_GPIO_PORT(H, bank=4, port=1, pins=8).
+static constexpr uint32_t kPcie3v3GpioBank = 4U;
+static constexpr uint32_t kPcie3v3GpioPort = 1U;
+static constexpr uint32_t kPcie3v3GpioPin = 4U;
+
+// Tegra186/234 GPIO security and control register offsets/bits (gpio-tegra186.c).
+static constexpr uint32_t kGpioVmOff = 0x00U;
+static constexpr uint32_t kGpioVmRwMask = 0x03U;
+static constexpr uint32_t kGpioScrOff = 0x04U;
+static constexpr uint32_t kGpioScrSecWen = 1U << 28;
+static constexpr uint32_t kGpioScrSecRen = 1U << 27;
+static constexpr uint32_t kGpioScrSecG1w = 1U << 9;
+static constexpr uint32_t kGpioScrSecG1r = 1U << 1;
+static constexpr uint32_t kGpioEnableConfigOff = 0x00U;
+static constexpr uint32_t kGpioEnableBit = 1U << 0;
+static constexpr uint32_t kGpioOutBit = 1U << 1;
+static constexpr uint32_t kGpioInputOff = 0x08U;
+static constexpr uint32_t kGpioInputHighBit = 1U << 0;
+static constexpr uint32_t kGpioOutputControlOff = 0x0cU;
+static constexpr uint32_t kGpioOutputFloatedBit = 1U << 0;
+static constexpr uint32_t kGpioOutputValueOff = 0x10U;
+static constexpr uint32_t kGpioOutputHighBit = 1U << 0;
+
+// Tegra234 pinmux register bitfields for spi5_mosi_pac2 (pinctrl-tegra234.c).
+static constexpr uint32_t kPinmuxPmMask = 0x3U << 0;
+static constexpr uint32_t kPinmuxPmRsvd3 = 0x3U << 0;
+static constexpr uint32_t kPinmuxPupdMask = 0x3U << 2;
+static constexpr uint32_t kPinmuxPupdPullUp = 0x2U << 2;
+static constexpr uint32_t kPinmuxTristateBit = 1U << 4;
+static constexpr uint32_t kPinmuxEInputBit = 1U << 6;
+static constexpr uint32_t kPinmuxLpdrBit = 1U << 8;
+static constexpr uint32_t kPinmuxSfioSelBit = 1U << 10;
+
 // Shared non-ISO SMMU-500 smmu_niso1 (also hosts PCIe C1 RTL8125 SID 0x05).
 // Global regs + SMR[0..127] + S2CR[0..127] reside within the first 4 KiB; map 64 KiB.
 static constexpr uint64_t kSmmuNiso1Base = 0x08000000ULL;
@@ -253,6 +305,16 @@ static constexpr uint32_t kXhciPortScSpeedShift = 10U;
 static constexpr uint32_t kXhciPortScSpeedMask = 0xfU;
 static constexpr uint32_t kXhciMaxLogPorts = 16U;
 
+// xHCI 1.2 Section 5.5.2.1 IMAN and 5.5.2.3.3 ERDP bits.
+static constexpr uint32_t kXhciImanIp = 1U << 0; // RW1C Interrupt Pending
+static constexpr uint32_t kXhciImanIe = 1U << 1; // RW Interrupt Enable
+static constexpr uint64_t kXhciErdpEhb = 1ULL << 3; // RW1C Event Handler Busy
+static constexpr uint64_t kXhciErdpAddrMask = ~15ULL;
+static constexpr uint32_t kXhciSecMaxPasses = 16U;
+static constexpr uint32_t kXhciSecActivePollUs = 500U;    // 2 kHz active (16x faster than 125 Hz HID)
+static constexpr uint32_t kXhciSecIdlePollUs = 2000U;     // 2 ms idle (halves wake jitter vs 4 ms)
+static constexpr uint32_t kXhciSecSafetyCheckMask = 0xfU; // safety check every 16th idle poll
+
 // AppleUSBHostPort::start() reads a 28-byte "port-timing" OSData property
 // (7 x uint32_t ms) before falling back to Apple Silicon DWC3 defaults
 // {20, 10, 10, 100, 50, 10, 2}.
@@ -332,6 +394,73 @@ inline void splitWrite64(void *base, uint32_t offset, uint64_t value) {
   reg[1] = uint32_t(value >> 32);
 }
 
+// Clear xHCI IMAN.IP (RW1C bit 0) while preserving IE (bit 1) and RsvdP bits.
+// Returns true if IP was set and cleared.
+inline bool clearImanPending(volatile uint32_t *irBase) {
+  if (!irBase) return false;
+  const uint32_t iman = irBase[kXhciIrIman / 4U];
+  if ((iman & kXhciImanIp) == 0U) return false;
+  irBase[kXhciIrIman / 4U] = iman;
+  fullBarrier();
+  return true;
+}
+
+struct SecondaryDrainResult {
+  bool progressed;
+  bool skipped;
+  uint32_t passes;
+  uint32_t drains;
+  uint32_t ipClears;
+  uint64_t erdpBefore;
+  uint64_t erdpAfter;
+};
+
+inline bool secondaryInterrupterHasPending(uint32_t iman, uint64_t erdp) {
+  return ((iman & kXhciImanIp) != 0U) || ((erdp & kXhciErdpEhb) != 0ULL);
+}
+
+// Drain a secondary xHCI interrupter (IR1) without busy-looping when ERDP does
+// not advance. Per xHCI 1.2 Sec 4.17.5 (and matching AppleUSBXHCI's primary
+// interrupt filter -> workloop action contract), when forceCheck is false and
+// both IMAN.IP and ERDP.EHB are 0, skip invoking the handler altogether to
+// avoid unnecessary workloop/MMIO churn. Otherwise clear IMAN.IP (RW1C) before
+// invoking the workloop handler on each pass and break immediately if ERDP does
+// not advance.
+template <typename ReadImanFn, typename WriteImanFn, typename ReadErdpFn, typename HandlerFn>
+inline SecondaryDrainResult drainSecondaryInterrupter(uint32_t maxPasses,
+                                                      ReadImanFn readIman,
+                                                      WriteImanFn writeIman,
+                                                      ReadErdpFn readErdp,
+                                                      HandlerFn invokeHandler,
+                                                      bool forceCheck = true) {
+  SecondaryDrainResult res = {};
+  res.erdpBefore = readErdp();
+  res.erdpAfter = res.erdpBefore;
+  uint64_t passBefore = res.erdpBefore;
+  for (uint32_t pass = 0U; pass < maxPasses; ++pass) {
+    const uint32_t iman = readIman();
+    if (pass == 0U && !forceCheck && !secondaryInterrupterHasPending(iman, passBefore)) {
+      res.skipped = true;
+      return res;
+    }
+    if ((iman & kXhciImanIp) != 0U) {
+      writeIman(iman);
+      ++res.ipClears;
+    }
+    invokeHandler();
+    ++res.passes;
+    const uint64_t passAfter = readErdp();
+    if (((passBefore ^ passAfter) & kXhciErdpAddrMask) == 0ULL) {
+      break;
+    }
+    ++res.drains;
+    passBefore = passAfter;
+  }
+  res.erdpAfter = passBefore;
+  res.progressed = (((res.erdpBefore ^ res.erdpAfter) & kXhciErdpAddrMask) != 0ULL);
+  return res;
+}
+
 struct MmioIo {
   void *cookie;
   size_t registerBytes;
@@ -339,6 +468,103 @@ struct MmioIo {
   int (*write32)(void *cookie, size_t offset, uint32_t value);
   int (*barrier)(void *cookie);
 };
+
+// Tegra234 Main GPIO & Pinmux helpers (gpio-tegra186.c, pinctrl-tegra234.c).
+inline uint32_t tegraGpioCtrlOffset(uint32_t bank, uint32_t port, uint32_t pin) {
+  return bank * 0x1000U + port * 0x200U + pin * 0x20U;
+}
+
+inline uint32_t tegraGpioSecOffset(uint32_t bank, uint32_t port, uint32_t pin) {
+  return bank * 0x1000U + port * 0x40U + pin * 0x08U;
+}
+
+inline bool tegraGpioIsAccessible(uint32_t vm, uint32_t scr) {
+  if (vm == 0xffffffffU || scr == 0xffffffffU) return false;
+  if ((vm & kGpioVmRwMask) != kGpioVmRwMask) return false;
+  const bool canRead = ((scr & kGpioScrSecRen) == 0U) || ((scr & kGpioScrSecG1r) != 0U);
+  const bool canWrite = ((scr & kGpioScrSecWen) == 0U) || ((scr & kGpioScrSecG1w) != 0U);
+  return canRead && canWrite;
+}
+
+inline uint32_t planPinmuxGpioOutput(uint32_t curVal) {
+  uint32_t v = curVal;
+  v &= ~(kPinmuxPmMask | kPinmuxPupdMask | kPinmuxTristateBit |
+         kPinmuxEInputBit | kPinmuxLpdrBit | kPinmuxSfioSelBit);
+  v |= kPinmuxPmRsvd3 | kPinmuxPupdPullUp;
+  return v;
+}
+
+struct TegraGpioState {
+  bool accessible;
+  uint32_t vm;
+  uint32_t scr;
+  uint32_t enCfg;
+  uint32_t outCtrl;
+  uint32_t outVal;
+  uint32_t input;
+};
+
+inline Status readTegraGpioState(const MmioIo &secIo, const MmioIo &gpioIo,
+                                 uint32_t bank, uint32_t port, uint32_t pin,
+                                 TegraGpioState *out) {
+  if (!out || !secIo.read32 || !gpioIo.read32) return Status::BadArgument;
+  memset(out, 0, sizeof(*out));
+  const size_t secOff = tegraGpioSecOffset(bank, port, pin);
+  const size_t ctrlOff = tegraGpioCtrlOffset(bank, port, pin);
+  if (secOff + kGpioScrOff + 4U > secIo.registerBytes ||
+      ctrlOff + kGpioOutputValueOff + 4U > gpioIo.registerBytes) {
+    return Status::OutOfBounds;
+  }
+  if (secIo.read32(secIo.cookie, secOff + kGpioVmOff, &out->vm) ||
+      secIo.read32(secIo.cookie, secOff + kGpioScrOff, &out->scr)) {
+    return Status::IoError;
+  }
+  out->accessible = tegraGpioIsAccessible(out->vm, out->scr);
+  if (!out->accessible) return Status::Unsupported;
+  if (gpioIo.read32(gpioIo.cookie, ctrlOff + kGpioEnableConfigOff, &out->enCfg) ||
+      gpioIo.read32(gpioIo.cookie, ctrlOff + kGpioOutputControlOff, &out->outCtrl) ||
+      gpioIo.read32(gpioIo.cookie, ctrlOff + kGpioOutputValueOff, &out->outVal) ||
+      gpioIo.read32(gpioIo.cookie, ctrlOff + kGpioInputOff, &out->input)) {
+    return Status::IoError;
+  }
+  return Status::Ok;
+}
+
+// Drive a Tegra234 Main GPIO high as an output (tegra186_gpio_direction_output):
+// checks VM/SCR access first, sets OUTPUT_VALUE high, clears FLOATED, enables OUT.
+inline Status enableTegraGpioOutputHigh(const MmioIo &secIo, const MmioIo &gpioIo,
+                                        uint32_t bank, uint32_t port, uint32_t pin,
+                                        TegraGpioState *beforeOut, TegraGpioState *afterOut) {
+  if (!gpioIo.write32 || !gpioIo.barrier) return Status::BadArgument;
+  TegraGpioState before = {};
+  const Status st = readTegraGpioState(secIo, gpioIo, bank, port, pin, &before);
+  if (beforeOut) *beforeOut = before;
+  if (st != Status::Ok) return st;
+
+  const size_t ctrlOff = tegraGpioCtrlOffset(bank, port, pin);
+  const uint32_t newVal = before.outVal | kGpioOutputHighBit;
+  const uint32_t newCtrl = before.outCtrl & ~kGpioOutputFloatedBit;
+  const uint32_t newCfg = before.enCfg | kGpioEnableBit | kGpioOutBit;
+
+  if (gpioIo.write32(gpioIo.cookie, ctrlOff + kGpioOutputValueOff, newVal) ||
+      gpioIo.barrier(gpioIo.cookie) ||
+      gpioIo.write32(gpioIo.cookie, ctrlOff + kGpioOutputControlOff, newCtrl) ||
+      gpioIo.barrier(gpioIo.cookie) ||
+      gpioIo.write32(gpioIo.cookie, ctrlOff + kGpioEnableConfigOff, newCfg) ||
+      gpioIo.barrier(gpioIo.cookie)) {
+    return Status::IoError;
+  }
+
+  TegraGpioState after = {};
+  const Status rb = readTegraGpioState(secIo, gpioIo, bank, port, pin, &after);
+  if (afterOut) *afterOut = after;
+  if (rb != Status::Ok) return rb;
+  const bool ok = ((after.outVal & kGpioOutputHighBit) != 0U) &&
+                  ((after.outCtrl & kGpioOutputFloatedBit) == 0U) &&
+                  ((after.enCfg & (kGpioEnableBit | kGpioOutBit)) ==
+                   (kGpioEnableBit | kGpioOutBit));
+  return ok ? Status::Ok : Status::IoError;
+}
 
 // FPCI BAR0/BAR2/CFG1 planner: preserves unrelated bits and skips identical writes.
 struct FpciConfigPlan {

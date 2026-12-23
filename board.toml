@@ -49,6 +49,7 @@ archives = [
   "build-orin-nvidia-gpu.py",
   "build-orin-audio.py --kernel-archive",
   "build-orin-usb.py",
+  "build-orin-wifi.py",
   "build-gop-legacy-display-27.py",
 ]
 
@@ -81,6 +82,7 @@ kernel_args = [
   "tegra-tcu=1",
   "timebase-hz=24000000",
   "smp=1",
+  "armcpu-self-ipi=1",
   "window-auto=0",
   "memory-outside=1",
   "native-ufs-root=1",
@@ -88,9 +90,6 @@ kernel_args = [
   "gpu-addon=1",
   "tegra-nvme-smmu-bypass=1",
   "tegra-data-persist=2",
-  "sched_preemption_disable_debug_mode=0",
-  "interrupt-masked-debug-mode=0",
-  "acm_fastsim=1",
   "offline-mobile-graphics-load=1",
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
@@ -103,26 +102,32 @@ kernel_args = [
   "legacy-gop-wc=1",
   "offline-key-events=1",
   "fb-half=2",
-  "fb-gpu=0",
+  "fb-gpu=1",
   "vsync=60",
+  "vsync-fixed=1",
   "ethernet=1",
   "nvidia-gpu=1",
   "usb=1",
+  "wifi=2",
   "audio=1",
   "audio-force-pin=1",
+  "no-lc=1",
   "disable-watchdogd=1",
   "aks=1",
   "aks-data-identity=2",
-  "validation_disables=0x10",
   "ci-mps=0",
-  "exec-env=iconservicesagent:CI_ENABLE_MPS=0",
-  "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget",
 ]
 
-# Signed-text fixup (26C5035r QuartzCore IOMFBDisplay::framebuffer_pixel_format):
-# keep 8-bit BGRA instead of 'RGhA' while CADeviceIsVirtualized (vmm-present) is set.
+# Signed-text fixups (26C5035r, matched against UniXNU-sheng/board.toml):
+# 1. QuartzCore IOMFBDisplay::framebuffer_pixel_format (+0x5de1134): keep 8-bit BGRA while vmm-present is set.
+# 2. QuartzCore IOMFBDisplay::clone_update (+0x5dfde50): clear virtualized bit 0x1000 for AirPlay Screen Mirroring.
+# 3. appstoreagent MacLaunchServicesCatalog (+0x6d3388): scan /System/Volumes/Data for installed Mac App Store apps.
+# 4. AppPredictionClient +[ATXAppDisplayIdentifiers supportsAppWithRecord:] (+0x7389ac4): resolve firmlinked apps + Safari.
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
+  "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
+  "dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294",
 ]
 
 [payload.install]

@@ -1416,6 +1416,46 @@ inline uint32_t lpibAdvanceBytes(uint32_t prevLpib, uint32_t curLpib, uint32_t c
     return (curLpib >= prevLpib) ? (curLpib - prevLpib) : (cblBytes - prevLpib + curLpib);
 }
 
+// Plan the next DMA ring refill safely. If the pump thread wakes late and HW
+// LPIB has overtaken writeCursorBytes (ahead > cblBytes / 2), snap back to a
+// frame-aligned offset just ahead of LPIB instead of stalling for ~300 ms.
+inline bool planDmaRefill(uint32_t lpib, uint32_t writeCursorBytes, uint32_t cblBytes,
+                          uint32_t targetAheadBytes, uint32_t maxFrames,
+                          uint32_t *outStartCursorBytes, uint32_t *outFrames,
+                          bool *outOverrun) {
+    if (!outStartCursorBytes || !outFrames || !outOverrun ||
+        cblBytes < ORIN_AUDIO_FRAME_BYTES || (cblBytes % ORIN_AUDIO_FRAME_BYTES) != 0U ||
+        maxFrames == 0U) {
+        return false;
+    }
+    const uint32_t halfCbl = cblBytes / 2U;
+    if (targetAheadBytes > halfCbl) targetAheadBytes = halfCbl;
+    lpib %= cblBytes;
+    writeCursorBytes %= cblBytes;
+
+    const uint32_t aheadBytes = lpibAdvanceBytes(lpib, writeCursorBytes, cblBytes);
+    if (aheadBytes > halfCbl) {
+        uint32_t snap = (lpib + ORIN_AUDIO_FRAME_BYTES - 1U) & ~(ORIN_AUDIO_FRAME_BYTES - 1U);
+        snap %= cblBytes;
+        uint32_t frames = targetAheadBytes / ORIN_AUDIO_FRAME_BYTES;
+        if (frames > maxFrames) frames = maxFrames;
+        *outStartCursorBytes = snap;
+        *outFrames = frames;
+        *outOverrun = true;
+        return true;
+    }
+    *outStartCursorBytes = writeCursorBytes;
+    *outOverrun = false;
+    if (aheadBytes >= targetAheadBytes) {
+        *outFrames = 0U;
+        return true;
+    }
+    uint32_t frames = (targetAheadBytes - aheadBytes) / ORIN_AUDIO_FRAME_BYTES;
+    if (frames > maxFrames) frames = maxFrames;
+    *outFrames = frames;
+    return true;
+}
+
 inline uint32_t copyAndClearRingFrames(int16_t *ring, uint32_t ringFrames,
                                        uint64_t startFrame, int16_t *dstDma,
                                        uint32_t dmaByteOff, uint32_t cblBytes,

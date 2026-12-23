@@ -37,6 +37,8 @@ extern "C" void orin_ethernet_probe(void);
 extern "C" void orin_platform_misc_start(void);
 extern "C" void orin_hda_audio_probe(void);
 extern "C" void orin_usb_xhci_probe(void);
+extern "C" void orin_wifi_probe(void);
+extern "C" void orin_bluetooth_host_probe(void);
 #if defined(XNU_ORIN_NVIDIA_GPU) && XNU_ORIN_NVIDIA_GPU
 extern "C" void nvidia_gpu_probe(void);
 #endif
@@ -773,6 +775,8 @@ void native_legacy_display_late_probe(void) {
     orin_ethernet_probe();
     orin_hda_audio_probe();
     orin_usb_xhci_probe();
+    orin_bluetooth_host_probe();
+    orin_wifi_probe();
 
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }

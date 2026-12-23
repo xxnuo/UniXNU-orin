@@ -84,3 +84,4 @@ os:patches/xnu-12377/macos-jetsam-swap-policy.patch
 os:patches/xnu-12377/macos-dyld-16k-image-alignment.patch
 os:patches/xnu-12377/macos-bt-h4-prestop-pac-guard.patch
 os:patches/xnu-12377/macos-materialize-library-apple.patch
+device:patches/xnu-12377/orin-builtin-boot-args.patch

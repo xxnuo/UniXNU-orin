@@ -1,0 +1,5 @@
+deps/
+out/
+__pycache__/
+*.o
+*.a
