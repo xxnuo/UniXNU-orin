@@ -11,7 +11,7 @@
 extern "C" char PE_builtin_boot_args[] =
     "sched_preemption_disable_debug_mode=0 "
     "interrupt-masked-debug-mode=0 "
-    "validation_disables=0x10 "
+    "validation_disables=0x3ddfc "
     "acm_fastsim=1 "
     "exec-env=iconservicesagent:CI_ENABLE_MPS=0 "
     "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,"

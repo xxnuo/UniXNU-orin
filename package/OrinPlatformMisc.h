@@ -4,6 +4,9 @@
 // Register layouts & IDs verified against nv-tegra:
 //   - drivers/rtc/rtc-tegra.c, tegra234.dtsi (rtc@0c2a0000)
 //   - drivers/cpufreq/tegra194-cpufreq.c (ccplex@0e000000, MRQ_CPU_NDIV_LIMITS=67)
+//   - include/soc/tegra/bpmp-abi.h (MRQ_QUERY_ABI=23, MRQ_EMC_DVFS_LATENCY=31, MRQ_BWMGR_INT=83)
+//   - drivers/memory/tegra/tegra186-emc.c, tegra234.c:tegra234_mc_icc_set() (EMC DVFS via BWMGR_INT)
+//   - include/dt-bindings/clock/tegra234-clock.h (TEGRA234_CLK_EMC=31), include/linux/tegra-icc.h
 //   - drivers/pwm/pwm-tegra.c, tegra234-p3737-0000+p3701-0000.dts (pwm3@032a0000)
 //   - include/dt-bindings/thermal/tegra234-bpmp-thermal.h (MRQ_THERMAL=27)
 //   - /etc/nvfancontrol.conf (cool profile, TMARGIN enabled, Tj_max=105 C)
@@ -35,13 +38,28 @@ static constexpr uint32_t kTegraCcplexCoresPerCluster = 4u;
 static constexpr uint32_t kTegraCcplexNdivMask = 0x1ffu;
 static constexpr uint32_t kTegraCcplexRefClkMhz = 408u;
 static constexpr uint32_t kTegraCcplexActmonMinRefDelta = 16000u;
-static constexpr uint32_t kOrinCpuBoostThresholdKhz = 1800000u;
-static constexpr int32_t  kOrinCpuBoostMaxTjMc = 75000;
+static constexpr int32_t  kOrinCpuBoostMaxTjMc = 75000;      /* no boost write at/above 75 C */
+static constexpr int32_t  kOrinCpuThrottleOnTjMc = 95000;    /* drop to throttle NDIV at/above */
+static constexpr int32_t  kOrinCpuThrottleOffTjMc = 85000;   /* restore at/below */
 
 // Tegra234 BPMP MRQ IDs & thermal zone IDs (bpmp-abi.h, tegra234-bpmp-thermal.h).
 static constexpr uint32_t kTegraBpmpMrqThermal = 27u;
 static constexpr uint32_t kTegraBpmpCmdThermalGetTemp = 1u;
 static constexpr uint32_t kTegraBpmpMrqCpuNdivLimits = 67u;
+static constexpr uint32_t kTegraBpmpMrqQueryAbi = 23u;
+static constexpr uint32_t kTegraBpmpMrqEmcDvfsLatency = 31u;
+static constexpr uint32_t kTegraBpmpMrqBwmgrInt = 83u;
+static constexpr uint32_t kTegraBpmpCmdClkRoundRate = 3u;
+static constexpr uint32_t kTegraBpmpCmdBwmgrIntQueryAbi = 1u;
+static constexpr uint32_t kTegraBpmpCmdBwmgrIntCalcAndSet = 2u;
+static constexpr uint32_t kTegraBpmpCmdBwmgrIntCapSet = 3u;
+static constexpr uint8_t  kTegraBwmgrIntUnitKbps = 0u;
+static constexpr uint8_t  kTegraBwmgrIntUnitKhz = 1u;
+static constexpr uint32_t kTegraIccBpmpCpuCluster0 = 2u;     /* TEGRA_ICC_BPMP_CPU_CLUSTER0 */
+static constexpr uint32_t kTegraClkEmc = 31u;                /* TEGRA234_CLK_EMC */
+static constexpr uint32_t kTegraEmcDvfsLatencyMaxPairs = 14u;
+/* AGX Orin 64G LPDDR5-6400 x256: BPMP EMC clock tops out at 3199 MHz (data-rate equivalent). */
+static constexpr uint64_t kOrinEmcExpectedMaxHz = 3199000000ULL;
 static constexpr uint32_t kTegraThermalZoneCpu = 0u;
 static constexpr uint32_t kTegraThermalZoneGpu = 1u;
 static constexpr uint32_t kTegraThermalZoneSoc0 = 5u;
@@ -123,18 +141,65 @@ static inline uint32_t orin_cpufreq_measure_khz(uint32_t delta_core,
         static_cast<uint64_t>(delta_ref));
 }
 
-// Decide whether a safe boost write to ndiv_max should be performed.
+static inline bool orin_cpu_limits_valid(uint16_t ndiv_min, uint16_t ndiv_max) {
+    return ndiv_max != 0u && ndiv_max <= kTegraCcplexNdivMask && ndiv_min <= ndiv_max;
+}
+
+// MAXN: boost any cluster whose NDIV is below the BPMP ndiv_max (unless Tj is hot).
 static inline bool orin_cpu_should_boost(uint16_t cur_ndiv,
                                          uint16_t ndiv_min,
                                          uint16_t ndiv_max,
-                                         uint32_t cur_khz,
                                          int32_t tj_mc,
                                          bool temp_valid) {
-    if (ndiv_max == 0u || ndiv_max > kTegraCcplexNdivMask || ndiv_min > ndiv_max) return false;
+    if (!orin_cpu_limits_valid(ndiv_min, ndiv_max)) return false;
     if (cur_ndiv >= ndiv_max) return false;
-    if (cur_khz >= kOrinCpuBoostThresholdKhz) return false;
     if (temp_valid && tj_mc >= kOrinCpuBoostMaxTjMc) return false;
     return true;
+}
+
+// Software thermal back-off NDIV: 3/4 of ndiv_max (2201.6 -> ~1651 MHz), never below ndiv_min.
+static inline uint16_t orin_cpu_throttle_ndiv(uint16_t ndiv_min, uint16_t ndiv_max) {
+    const uint16_t t = static_cast<uint16_t>((static_cast<uint32_t>(ndiv_max) * 3u) / 4u);
+    return (t < ndiv_min) ? ndiv_min : t;
+}
+
+// Throttle hysteresis: enter at >= 95 C, leave at <= 85 C, hold state on invalid reads.
+static inline bool orin_cpu_thermal_throttled(int32_t tj_mc, bool temp_valid, bool prev) {
+    if (!temp_valid) return prev;
+    if (tj_mc >= kOrinCpuThrottleOnTjMc) return true;
+    if (tj_mc <= kOrinCpuThrottleOffTjMc) return false;
+    return prev;
+}
+
+// NDIV the 5 s governor should request for one cluster.
+static inline uint16_t orin_cpu_governor_ndiv(uint16_t base_ndiv,
+                                              uint16_t ndiv_min,
+                                              uint16_t ndiv_max,
+                                              bool boosted,
+                                              bool throttled) {
+    uint16_t want = boosted ? ndiv_max : base_ndiv;
+    if (throttled) {
+        const uint16_t cap = orin_cpu_throttle_ndiv(ndiv_min, ndiv_max);
+        if (want > cap) want = cap;
+    }
+    return want;
+}
+
+// Pick the highest EMC DVFS node (kHz) from MRQ_EMC_DVFS_LATENCY pairs; 0 if none.
+static inline uint64_t orin_emc_max_rate_hz(const uint32_t *freq_khz, uint32_t num_pairs) {
+    if (!freq_khz) return 0u;
+    if (num_pairs > kTegraEmcDvfsLatencyMaxPairs) num_pairs = kTegraEmcDvfsLatencyMaxPairs;
+    uint32_t best = 0u;
+    for (uint32_t i = 0u; i < num_pairs; ++i) {
+        if (freq_khz[i] > best) best = freq_khz[i];
+    }
+    return static_cast<uint64_t>(best) * 1000ULL;
+}
+
+// EMC counts as "at max" within 1 MHz (BPMP reports e.g. 3199000000 vs table 3199000 kHz).
+static inline bool orin_emc_needs_boost(int64_t cur_hz, uint64_t max_hz) {
+    if (max_hz == 0u || cur_hz <= 0) return false;
+    return static_cast<uint64_t>(cur_hz) + 1000000ULL < max_hz;
 }
 
 // Compute Tegra194/234 PWM CSR_0 register value matching drivers/pwm/pwm-tegra.c.

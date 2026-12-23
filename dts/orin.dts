@@ -36,3 +36,18 @@
 		reg = <0x0 0x80000000 0x10 0x80000000>;
 	};
 };
+
+// Report MAXN CPU/EMC rates (hw.cpufrequency / gPEClockFrequencyInfo) and the
+// physical 3x4 Cortex-A78AE cluster topology (hw.perflevel0.cpusperl2 = 4).
+&cpu0  { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <0>; cluster-core-id = <0>; };
+&cpu1  { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <0>; cluster-core-id = <1>; };
+&cpu2  { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <0>; cluster-core-id = <2>; };
+&cpu3  { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <0>; cluster-core-id = <3>; };
+&cpu4  { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <1>; cluster-core-id = <0>; };
+&cpu5  { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <1>; cluster-core-id = <1>; };
+&cpu6  { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <1>; cluster-core-id = <2>; };
+&cpu7  { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <1>; cluster-core-id = <3>; };
+&cpu8  { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <2>; cluster-core-id = <0>; };
+&cpu9  { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <2>; cluster-core-id = <1>; };
+&cpu10 { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <2>; cluster-core-id = <2>; };
+&cpu11 { clock-frequency = <2201600000>; memory-frequency = <3199000000>; die-cluster-id = <2>; cluster-core-id = <3>; };

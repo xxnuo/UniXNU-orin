@@ -81,6 +81,7 @@ kernel_args = [
   "serial=3",
   "tegra-tcu=1",
   "timebase-hz=24000000",
+  "timebase-user=1",
   "smp=1",
   "armcpu-self-ipi=1",
   "window-auto=0",

@@ -4,7 +4,11 @@
 //
 // Boot-args (all optional; defaults fit within the 980 B boot-arg budget):
 //   rtc=<0|1>        Wall-clock sync from UEFI rtc-epoch or rtc@0c2a0000 (default 1).
-//   cpu-boost=<0|1>  Raise cluster NDIV to BPMP max if inherited < 1.8 GHz (default 1).
+//   cpu-boost=<0|1>  MAXN: raise every cluster NDIV to BPMP ndiv_max (Tj < 75 C), with a
+//                    5 s thermal back-off to 3/4 ndiv_max at Tj >= 95 C, restore <= 85 C.
+//                    0 = telemetry only, no NDIV writes (default 1).
+//   emc-boost=<0|1>  Raise EMC (LPDDR5) to the top BPMP DVFS node via MRQ_BWMGR_INT,
+//                    falling back to MRQ_CLK set_rate (default 1).
 //   fan=<0|1>        Thermal-reactive PWM3 cooling fan loop (default 1).
 #include "OrinPlatformMisc.h"
 
@@ -48,6 +52,87 @@ struct BpmpCpuNdivLimitsResp {
     uint16_t ndiv_max;
     uint16_t ndiv_min;
 } __attribute__((packed));
+
+struct BpmpQueryAbiReq {
+    uint32_t mrq;
+} __attribute__((packed));
+
+struct BpmpQueryAbiResp {
+    int32_t status;
+} __attribute__((packed));
+
+struct BpmpEmcDvfsLatencyPair {
+    uint32_t freq_khz;
+    uint32_t latency_ns;
+} __attribute__((packed));
+
+struct BpmpEmcDvfsLatencyResp {
+    uint32_t num_pairs;
+    BpmpEmcDvfsLatencyPair pairs[kTegraEmcDvfsLatencyMaxPairs];
+} __attribute__((packed));
+
+struct BpmpBwmgrIntQueryAbi {
+    uint32_t type;
+} __attribute__((packed));
+
+struct BpmpBwmgrIntCalcAndSet {
+    uint32_t client_id;
+    uint32_t niso_bw;
+    uint32_t iso_bw;
+    uint32_t mc_floor;
+    uint8_t floor_unit;
+} __attribute__((packed));
+
+struct BpmpBwmgrIntCapSet {
+    uint64_t rate;
+} __attribute__((packed));
+
+struct BpmpBwmgrIntReq {
+    uint32_t cmd;
+    union {
+        BpmpBwmgrIntQueryAbi query_abi;
+        BpmpBwmgrIntCalcAndSet calc;
+        BpmpBwmgrIntCapSet cap;
+    } u;
+} __attribute__((packed));
+
+struct BpmpBwmgrIntResp {
+    uint64_t rate;
+} __attribute__((packed));
+
+struct BpmpClkRoundRateReq {
+    uint32_t cmd_and_id;
+    int32_t unused;
+    int64_t rate;
+} __attribute__((packed));
+
+struct BpmpClkRoundRateResp {
+    int64_t rate;
+} __attribute__((packed));
+
+static_assert(sizeof(BpmpEmcDvfsLatencyResp) == 116, "mrq_emc_dvfs_latency_response");
+static_assert(sizeof(BpmpBwmgrIntReq) == 21, "mrq_bwmgr_int_request");
+static_assert(sizeof(BpmpClkRoundRateReq) == 16, "mrq_clk round_rate request");
+
+struct CpuClusterState {
+    bool valid;
+    bool boosted;      // ndiv_max requested (boot or deferred until Tj < 75 C)
+    uint16_t baseNdiv; // NDIV inherited from UEFI/BPMP at boot
+    uint16_t ndivMin;
+    uint16_t ndivMax;
+    uint16_t lastNdiv; // last NDIV written / observed
+    uint32_t refClkHz;
+    uint16_t mdiv;
+    uint16_t pdiv;
+};
+
+struct CpuGovernor {
+    IOMemoryMap *ccplexMap;
+    volatile uint8_t *ccplex;
+    bool allowBoost;
+    bool throttled;
+    CpuClusterState cl[kTegraCcplexNumClusters];
+};
 
 volatile int gStarted = 0;
 
@@ -149,8 +234,20 @@ uint32_t measureClusterKhz(volatile uint8_t *ccplex, uint32_t cluster) {
     return 0u;
 }
 
-void inspectAndBoostCpu(tegra_bpmp_t *bpmp, int32_t tjMc, bool tempValid) {
+uint32_t clusterNdivToKhz(const CpuClusterState &s, uint16_t ndiv) {
+    return orin_cpufreq_ndiv_to_khz(s.refClkHz, s.mdiv, s.pdiv, ndiv);
+}
+
+// Same as Linux tegra234_set_cpu_ndiv(): write NDIV into every core's scratch slot.
+void writeClusterNdiv(volatile uint8_t *ccplex, uint32_t cl, uint16_t ndiv) {
+    for (uint32_t core = 0u; core < kTegraCcplexCoresPerCluster; ++core) {
+        mmioWrite32(ccplex, orin_ccplex_scratch_offset(cl, core), ndiv);
+    }
+}
+
+void inspectAndBoostCpu(tegra_bpmp_t *bpmp, CpuGovernor *gov, int32_t tjMc, bool tempValid) {
     const bool allowBoost = bootArgEnabled("cpu-boost");
+    gov->allowBoost = allowBoost;
     IOMemoryMap *ccplexMap = mapPhys(kTegraCcplexBase, kTegraCcplexSize);
     if (!ccplexMap || !ccplexMap->getVirtualAddress()) {
         if (ccplexMap) ccplexMap->release();
@@ -158,6 +255,8 @@ void inspectAndBoostCpu(tegra_bpmp_t *bpmp, int32_t tjMc, bool tempValid) {
         return;
     }
     auto *ccplex = reinterpret_cast<volatile uint8_t *>(ccplexMap->getVirtualAddress());
+    gov->ccplexMap = ccplexMap;
+    gov->ccplex = ccplex;
 
     for (uint32_t cl = 0u; cl < kTegraCcplexNumClusters; ++cl) {
         const uint32_t scratchOff = orin_ccplex_scratch_offset(cl, 0u);
@@ -176,28 +275,186 @@ void inspectAndBoostCpu(tegra_bpmp_t *bpmp, int32_t tjMc, bool tempValid) {
                      cl, curNdiv, measKhz / 1000u, rc, bpmpErr);
             continue;
         }
-        const uint32_t curKhz = orin_cpufreq_ndiv_to_khz(lim.ref_clk_hz, lim.mdiv, lim.pdiv, curNdiv);
-        const uint32_t maxKhz = orin_cpufreq_ndiv_to_khz(lim.ref_clk_hz, lim.mdiv, lim.pdiv, lim.ndiv_max);
-        const uint32_t effKhz = (measKhz > 0u) ? measKhz : curKhz;
+        CpuClusterState &s = gov->cl[cl];
+        s.valid = orin_cpu_limits_valid(lim.ndiv_min, lim.ndiv_max);
+        s.baseNdiv = curNdiv;
+        s.lastNdiv = curNdiv;
+        s.ndivMin = lim.ndiv_min;
+        s.ndivMax = lim.ndiv_max;
+        s.refClkHz = lim.ref_clk_hz;
+        s.mdiv = lim.mdiv;
+        s.pdiv = lim.pdiv;
+        const uint32_t curKhz = clusterNdivToKhz(s, curNdiv);
+        const uint32_t maxKhz = clusterNdivToKhz(s, lim.ndiv_max);
         const bool doBoost = allowBoost &&
-                             orin_cpu_should_boost(curNdiv, lim.ndiv_min, lim.ndiv_max,
-                                                   effKhz, tjMc, tempValid);
+                             orin_cpu_should_boost(curNdiv, lim.ndiv_min, lim.ndiv_max, tjMc, tempValid);
         if (doBoost) {
-            for (uint32_t core = 0u; core < kTegraCcplexCoresPerCluster; ++core) {
-                mmioWrite32(ccplex, orin_ccplex_scratch_offset(cl, core), lim.ndiv_max);
-            }
+            writeClusterNdiv(ccplex, cl, lim.ndiv_max);
+            s.boosted = true;
+            s.lastNdiv = lim.ndiv_max;
             IODelay(500);
             const uint16_t newNdiv = static_cast<uint16_t>(mmioRead32(ccplex, scratchOff) & kTegraCcplexNdivMask);
             const uint32_t newMeasKhz = measureClusterKhz(ccplex, cl);
             MISC_LOG("OrinPlatformMisc: cpu cl=%u boosted ndiv %u->%u (%uMHz->%uMHz, max=%uMHz)\n",
                      cl, curNdiv, newNdiv, measKhz / 1000u, newMeasKhz / 1000u, maxKhz / 1000u);
         } else {
+            // boost=0 at max, 1 deferred (Tj hot / invalid limits), 2 disabled by cpu-boost=0.
+            const unsigned why = !allowBoost ? 2u : (curNdiv >= lim.ndiv_max ? 0u : 1u);
             MISC_LOG("OrinPlatformMisc: cpu cl=%u ndiv=%u/%u cur=%uMHz meas=%uMHz max=%uMHz boost=%u\n",
-                     cl, curNdiv, lim.ndiv_max, curKhz / 1000u, measKhz / 1000u,
-                     maxKhz / 1000u, allowBoost ? 0u : 2u);
+                     cl, curNdiv, lim.ndiv_max, curKhz / 1000u, measKhz / 1000u, maxKhz / 1000u, why);
         }
     }
-    ccplexMap->release();
+}
+
+// 5 s governor step: deferred boost once Tj < 75 C, thermal back-off with hysteresis.
+void cpuGovernorStep(CpuGovernor *gov, int32_t hotMc, bool valid) {
+    const bool thr = orin_cpu_thermal_throttled(hotMc, valid, gov->throttled);
+    if (thr != gov->throttled) {
+        MISC_LOG("OrinPlatformMisc: cpu thermal %s at %d.%dC\n", thr ? "throttle" : "restore",
+                 hotMc / 1000, (hotMc < 0 ? -hotMc : hotMc) % 1000 / 100);
+    }
+    gov->throttled = thr;
+    for (uint32_t cl = 0u; cl < kTegraCcplexNumClusters; ++cl) {
+        CpuClusterState &s = gov->cl[cl];
+        if (!s.valid) continue;
+        if (!s.boosted && valid &&
+            orin_cpu_should_boost(s.baseNdiv, s.ndivMin, s.ndivMax, hotMc, valid)) {
+            s.boosted = true;
+        }
+        const uint16_t want = orin_cpu_governor_ndiv(s.baseNdiv, s.ndivMin, s.ndivMax, s.boosted, thr);
+        if (want == s.lastNdiv) continue;
+        writeClusterNdiv(gov->ccplex, cl, want);
+        MISC_LOG("OrinPlatformMisc: cpu cl=%u ndiv %u->%u (%uMHz) tj=%d.%dC\n", cl, s.lastNdiv, want,
+                 clusterNdivToKhz(s, want) / 1000u, hotMc / 1000, (hotMc < 0 ? -hotMc : hotMc) % 1000 / 100);
+        s.lastNdiv = want;
+    }
+}
+
+bool bpmpMrqSupported(tegra_bpmp_t *bpmp, uint32_t mrq) {
+    BpmpQueryAbiReq req = {mrq};
+    BpmpQueryAbiResp resp = {-1};
+    int32_t err = 0;
+    const int rc = tegra_bpmp_transfer(bpmp, kTegraBpmpMrqQueryAbi, &req, sizeof(req),
+                                       &resp, sizeof(resp), &err, 250000U);
+    return rc == 0 && err == 0 && resp.status == 0;
+}
+
+int bwmgrIntTransfer(tegra_bpmp_t *bpmp, const BpmpBwmgrIntReq &req, uint64_t *rateHz, int32_t *bpmpErr) {
+    BpmpBwmgrIntResp resp = {};
+    *bpmpErr = 0;
+    const int rc = tegra_bpmp_transfer(bpmp, kTegraBpmpMrqBwmgrInt, &req, sizeof(req),
+                                       &resp, sizeof(resp), bpmpErr, 250000U);
+    if (rateHz) *rateHz = resp.rate;
+    return rc;
+}
+
+int bwmgrCalcAndSetFloor(tegra_bpmp_t *bpmp, uint32_t floor, uint8_t unit, uint64_t *rateHz, int32_t *bpmpErr) {
+    BpmpBwmgrIntReq req = {};
+    req.cmd = kTegraBpmpCmdBwmgrIntCalcAndSet;
+    req.u.calc.client_id = kTegraIccBpmpCpuCluster0;
+    req.u.calc.mc_floor = floor;
+    req.u.calc.floor_unit = unit;
+    return bwmgrIntTransfer(bpmp, req, rateHz, bpmpErr);
+}
+
+int64_t emcRateHz(tegra_bpmp_t *bpmp) {
+    int64_t hz = 0;
+    return (tegra_bpmp_clk_get_rate(bpmp, kTegraClkEmc, &hz) == 0) ? hz : -1;
+}
+
+// Linux tegra234 path: tegra186-emc probes MRQ_EMC_DVFS_LATENCY for the rate table, and EMC
+// DVFS is owned by BPMP-FW, driven through tegra234_mc_icc_set() -> MRQ_BWMGR_INT CALC_AND_SET.
+void inspectAndBoostEmc(tegra_bpmp_t *bpmp, int32_t tjMc, bool tempValid) {
+    const bool allow = bootArgEnabled("emc-boost");
+    const int64_t curHz = emcRateHz(bpmp);
+
+    uint64_t maxHz = 0u;
+    uint32_t pairs = 0u;
+    uint32_t minKhz = 0u;
+    const char *src = "none";
+    if (bpmpMrqSupported(bpmp, kTegraBpmpMrqEmcDvfsLatency)) {
+        BpmpEmcDvfsLatencyResp lat = {};
+        int32_t err = 0;
+        const int rc = tegra_bpmp_transfer(bpmp, kTegraBpmpMrqEmcDvfsLatency, nullptr, 0u,
+                                           &lat, sizeof(lat), &err, 250000U);
+        if (rc == 0 && err == 0) {
+            uint32_t freqs[kTegraEmcDvfsLatencyMaxPairs] = {};
+            pairs = (lat.num_pairs > kTegraEmcDvfsLatencyMaxPairs) ? kTegraEmcDvfsLatencyMaxPairs : lat.num_pairs;
+            for (uint32_t i = 0u; i < pairs; ++i) {
+                freqs[i] = lat.pairs[i].freq_khz;
+                if (minKhz == 0u || freqs[i] < minKhz) minKhz = freqs[i];
+                MISC_LOG("OrinPlatformMisc: emc dvfs[%u] %uMHz lat=%uns\n",
+                         i, freqs[i] / 1000u, lat.pairs[i].latency_ns);
+            }
+            maxHz = orin_emc_max_rate_hz(freqs, pairs);
+            if (maxHz) src = "dvfs";
+        } else {
+            MISC_LOG("OrinPlatformMisc: emc dvfs latency rc=%d err=%d\n", rc, err);
+        }
+    }
+    if (maxHz == 0u) {
+        BpmpClkRoundRateReq req = {(kTegraBpmpCmdClkRoundRate << 24) | kTegraClkEmc, 0,
+                                   static_cast<int64_t>(kOrinEmcExpectedMaxHz)};
+        BpmpClkRoundRateResp resp = {};
+        int32_t err = 0;
+        if (tegra_bpmp_transfer(bpmp, BPMP_MRQ_CLK, &req, sizeof(req), &resp, sizeof(resp),
+                                &err, 250000U) == 0 && err == 0 && resp.rate > 0) {
+            maxHz = static_cast<uint64_t>(resp.rate);
+            src = "round";
+        }
+    }
+    MISC_LOG("OrinPlatformMisc: emc cur=%lldMHz max=%lluMHz min=%uMHz src=%s pairs=%u boost=%u\n",
+             static_cast<long long>(curHz / 1000000), static_cast<unsigned long long>(maxHz / 1000000ULL),
+             minKhz / 1000u, src, pairs, allow ? 1u : 0u);
+    if (!allow || curHz <= 0 || !orin_emc_needs_boost(curHz, maxHz)) return;
+    if (tempValid && tjMc >= kOrinCpuThrottleOnTjMc) {
+        MISC_LOG("OrinPlatformMisc: emc boost skipped, tj=%d.%dC\n", tjMc / 1000, tjMc % 1000 / 100);
+        return;
+    }
+
+    const uint32_t maxKhz = static_cast<uint32_t>(maxHz / 1000ULL);
+    if (bpmpMrqSupported(bpmp, kTegraBpmpMrqBwmgrInt)) {
+        BpmpBwmgrIntReq q = {};
+        q.cmd = kTegraBpmpCmdBwmgrIntQueryAbi;
+        q.u.query_abi.type = kTegraBpmpCmdBwmgrIntCalcAndSet;
+        int32_t err = 0;
+        uint64_t rate = 0u;
+        int rc = bwmgrIntTransfer(bpmp, q, nullptr, &err);
+        if (rc == 0 && err == 0) {
+            // Floor in kHz first; LPDDR5 x256 => 32 B per EMC clock as the kBps fallback.
+            rc = bwmgrCalcAndSetFloor(bpmp, maxKhz, kTegraBwmgrIntUnitKhz, &rate, &err);
+            MISC_LOG("OrinPlatformMisc: emc bwmgr floor=%ukHz rc=%d err=%d rate=%lluMHz\n",
+                     maxKhz, rc, err, static_cast<unsigned long long>(rate / 1000000ULL));
+            if (rc != 0 || rate + 1000000ULL < maxHz) {
+                BpmpBwmgrIntReq cap = {};
+                cap.cmd = kTegraBpmpCmdBwmgrIntCapSet;
+                cap.u.cap.rate = maxHz;
+                const int capRc = bwmgrIntTransfer(bpmp, cap, nullptr, &err);
+                const uint64_t kbps64 = static_cast<uint64_t>(maxKhz) * 32ULL;
+                const uint32_t kbps = (kbps64 > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(kbps64);
+                rc = bwmgrCalcAndSetFloor(bpmp, kbps, kTegraBwmgrIntUnitKbps, &rate, &err);
+                MISC_LOG("OrinPlatformMisc: emc bwmgr cap_rc=%d floor=%ukBps rc=%d err=%d rate=%lluMHz\n",
+                         capRc, kbps, rc, err, static_cast<unsigned long long>(rate / 1000000ULL));
+            }
+        } else {
+            MISC_LOG("OrinPlatformMisc: emc bwmgr calc_and_set unsupported rc=%d err=%d\n", rc, err);
+        }
+    } else {
+        MISC_LOG("OrinPlatformMisc: emc MRQ_BWMGR_INT unsupported\n");
+    }
+    IOSleep(5);
+    int64_t nowHz = emcRateHz(bpmp);
+    if (orin_emc_needs_boost(nowHz, maxHz)) {
+        int64_t actual = 0;
+        const int rc = tegra_bpmp_clk_set_rate(bpmp, kTegraClkEmc, static_cast<int64_t>(maxHz), &actual);
+        MISC_LOG("OrinPlatformMisc: emc clk set_rate rc=%d err=%d actual=%lldMHz\n",
+                 rc, bpmp->last_bpmp_err, static_cast<long long>(actual / 1000000));
+        IOSleep(5);
+        nowHz = emcRateHz(bpmp);
+    }
+    MISC_LOG("OrinPlatformMisc: emc %lldMHz->%lldMHz (max=%lluMHz)\n",
+             static_cast<long long>(curHz / 1000000), static_cast<long long>(nowHz / 1000000),
+             static_cast<unsigned long long>(maxHz / 1000000ULL));
 }
 
 void writeFanPwm(volatile uint8_t *pwmRegs, uint8_t duty, uint64_t pwmClkHz) {
@@ -240,10 +497,32 @@ void platformMiscWorker(void *arg, wait_result_t wr) {
              gpuMc / 1000, (gpuMc < 0 ? -gpuMc : gpuMc) % 1000 / 100, gpuOk ? 1u : 0u,
              tjMc / 1000, (tjMc < 0 ? -tjMc : tjMc) % 1000 / 100, tjOk ? 1u : 0u);
 
-    inspectAndBoostCpu(&bpmp, tjMc, tjOk);
+    CpuGovernor gov = {};
+    inspectAndBoostCpu(&bpmp, &gov, tjMc, tjOk);
+    inspectAndBoostEmc(&bpmp, tjMc, tjOk);
 
-    if (!bootArgEnabled("fan")) {
-        MISC_LOG("OrinPlatformMisc: fan loop skipped (fan=0)\n");
+    bool govOn = gov.allowBoost && gov.ccplex != nullptr;
+    bool anyCluster = false;
+    for (uint32_t cl = 0u; cl < kTegraCcplexNumClusters; ++cl) anyCluster = anyCluster || gov.cl[cl].valid;
+    govOn = govOn && anyCluster;
+
+    bool fanOn = bootArgEnabled("fan");
+    if (!fanOn) MISC_LOG("OrinPlatformMisc: fan loop skipped (fan=0)\n");
+    IOMemoryMap *pwmMap = nullptr;
+    volatile uint8_t *pwmRegs = nullptr;
+    if (fanOn) {
+        pwmMap = mapPhys(kTegraPwm3Base, kTegraPwm3Size);
+        if (!pwmMap || !pwmMap->getVirtualAddress()) {
+            if (pwmMap) pwmMap->release();
+            pwmMap = nullptr;
+            MISC_LOG("OrinPlatformMisc: pwm3 MMIO map failed\n");
+            fanOn = false;
+        } else {
+            pwmRegs = reinterpret_cast<volatile uint8_t *>(pwmMap->getVirtualAddress());
+        }
+    }
+    if (!fanOn && !govOn) {
+        if (gov.ccplexMap) gov.ccplexMap->release();
         rxMap->release();
         txMap->release();
         hspMap->release();
@@ -251,36 +530,34 @@ void platformMiscWorker(void *arg, wait_result_t wr) {
         return;
     }
 
-    IOMemoryMap *pwmMap = mapPhys(kTegraPwm3Base, kTegraPwm3Size);
-    if (!pwmMap || !pwmMap->getVirtualAddress()) {
-        if (pwmMap) pwmMap->release();
-        MISC_LOG("OrinPlatformMisc: pwm3 MMIO map failed\n");
-        rxMap->release();
-        txMap->release();
-        hspMap->release();
-        thread_terminate(current_thread());
-        return;
-    }
-    auto *pwmRegs = reinterpret_cast<volatile uint8_t *>(pwmMap->getVirtualAddress());
-    (void)tegra_bpmp_clk_enable(&bpmp, kTegraPwm3ClkId);
-    (void)tegra_bpmp_reset_deassert(&bpmp, kTegraPwm3ResetId);
     int64_t pwmClkHz = 0;
-    if (tegra_bpmp_clk_get_rate(&bpmp, kTegraPwm3ClkId, &pwmClkHz) != 0 || pwmClkHz <= 0) {
-        pwmClkHz = static_cast<int64_t>(kTegraFanDefaultPwmClkHz);
+    uint8_t curPwm = kOrinFanMinPwm;
+    bool fanForcedInit = false;
+    if (fanOn) {
+        (void)tegra_bpmp_clk_enable(&bpmp, kTegraPwm3ClkId);
+        (void)tegra_bpmp_reset_deassert(&bpmp, kTegraPwm3ResetId);
+        if (tegra_bpmp_clk_get_rate(&bpmp, kTegraPwm3ClkId, &pwmClkHz) != 0 || pwmClkHz <= 0) {
+            pwmClkHz = static_cast<int64_t>(kTegraFanDefaultPwmClkHz);
+        }
+        const uint32_t initCsr = mmioRead32(pwmRegs, 0u);
+        curPwm = orin_fan_pwm_from_csr(initCsr);
+        if (curPwm < kOrinFanMinPwm) curPwm = kOrinFanMinPwm;
+        fanForcedInit = (initCsr == 0u);
+        MISC_LOG("OrinPlatformMisc: fan init csr=0x%08x pwm=%u clk=%lldHz\n",
+                 initCsr, curPwm, static_cast<long long>(pwmClkHz));
     }
-    const uint32_t initCsr = mmioRead32(pwmRegs, 0u);
-    uint8_t curPwm = orin_fan_pwm_from_csr(initCsr);
-    if (curPwm < kOrinFanMinPwm) curPwm = kOrinFanMinPwm;
-    MISC_LOG("OrinPlatformMisc: fan init csr=0x%08x pwm=%u clk=%lldHz\n",
-             initCsr, curPwm, static_cast<long long>(pwmClkHz));
 
     uint32_t failsafeLogged = 0u;
-    bool fanForcedInit = (initCsr == 0u);
     for (;;) {
         int32_t hotMc = 0;
         bool valid = (readThermalTempMc(&bpmp, kTegraThermalZoneTjMax, &hotMc) == 0);
         if (!valid) {
             valid = (readThermalTempMc(&bpmp, kTegraThermalZoneCpu, &hotMc) == 0);
+        }
+        if (govOn) cpuGovernorStep(&gov, hotMc, valid);
+        if (!fanOn) {
+            IOSleep(kOrinFanPollMs);
+            continue;
         }
         uint8_t nextPwm = curPwm;
         if (!valid) {
