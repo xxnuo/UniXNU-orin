@@ -1435,6 +1435,8 @@ class OrinUsbXhci : public AppleUSBXHCI {
   uint64_t fLastActivityAbs = 0;
   uint64_t fIdleWindowAbs = 0;
   uint32_t fLastPolledDbCount = 0;
+  uint32_t fSecRtsOff = 0;    // cached RTSOFF (capability, constant after start)
+  uint32_t fSecMaxIntrs = 0;  // cached HCSPARAMS1.MaxIntrs
 
   static bool secondaryIsoFilter(OSObject *owner, IOFilterInterruptEventSource *) {
     auto *host = static_cast<OrinUsbXhci *>(owner);
@@ -1485,11 +1487,19 @@ class OrinUsbXhci : public AppleUSBXHCI {
       return false;
     }
     const uint32_t pollIdx = __atomic_fetch_add(&orin_usb_sec_polls, 1U, __ATOMIC_RELAXED);
-    const uint32_t rtsOff = regs[kXhciRtsOff / 4] & ~31U;
-    const uint32_t maxIntrs = (regs[kXhciHcsParams1 / 4] >> 8) & 0x7ffU;
-    if (rtsOff < 0x20U || rtsOff > kXusbHcdSize - 0x80U || maxIntrs < 2U) {
-      return false;
+    // RTSOFF/MaxIntrs are read-only capability registers: read the uncached
+    // MMIO once instead of on every 0.5-2 ms poll (saves 2 of ~10 reads/poll).
+    if (fSecRtsOff == 0U) {
+      const uint32_t rts = regs[kXhciRtsOff / 4] & ~31U;
+      const uint32_t mi = (regs[kXhciHcsParams1 / 4] >> 8) & 0x7ffU;
+      if (rts < 0x20U || rts > kXusbHcdSize - 0x80U || mi < 2U) {
+        return false;
+      }
+      fSecMaxIntrs = mi;
+      fSecRtsOff = rts;
     }
+    const uint32_t rtsOff = fSecRtsOff;
+    const uint32_t maxIntrs = fSecMaxIntrs;
     volatile uint32_t *ir1 = regs + (rtsOff + 0x40U) / 4;
     volatile uint32_t *ir2 = regs + (rtsOff + 0x60U) / 4;
     const bool normalReady = (ir1[2] & 0xffffU) != 0U;
