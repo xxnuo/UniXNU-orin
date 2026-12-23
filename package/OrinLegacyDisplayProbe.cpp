@@ -34,6 +34,9 @@ extern "C" const unsigned native_legacy_request_layout[6] __attribute__((weak_im
 extern "C" volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
 extern "C" void native_keystore_probe(void);
 extern "C" void orin_ethernet_probe(void);
+extern "C" void orin_platform_misc_start(void);
+extern "C" void orin_hda_audio_probe(void);
+extern "C" void orin_usb_xhci_probe(void);
 #if defined(XNU_ORIN_NVIDIA_GPU) && XNU_ORIN_NVIDIA_GPU
 extern "C" void nvidia_gpu_probe(void);
 #endif
@@ -249,6 +252,46 @@ static bool orin_fb_dump_enabled(void) {
     return cached == 1;
 }
 
+static bool orin_fb_perf_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned v = 0;
+        cached = (PE_parse_boot_argn("orin-fb-perf", &v, sizeof(v)) && v == 1u) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+static void orin_fb_log_copy_stats(const char *tag) {
+    const uint64_t n = native_legacy_copy_n;
+    if (!n) return;
+    uint64_t freq = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    const uint64_t sumTicks = native_legacy_copy_sum;
+    const uint64_t maxTicks = native_legacy_copy_max;
+    const uint64_t lastTicks = native_legacy_copy_last;
+    const uint64_t totalBytes = native_legacy_copy_bytes_sum;
+    const uint64_t avgUs = freq ? (sumTicks / n) * 1000000ULL / freq : 0ULL;
+    const uint64_t maxUs = freq ? maxTicks * 1000000ULL / freq : 0ULL;
+    const uint64_t lastUs = freq ? lastTicks * 1000000ULL / freq : 0ULL;
+    const uint64_t mbps = (freq && sumTicks)
+        ? (totalBytes / (1024ULL * 1024ULL)) * freq / sumTicks
+        : 0ULL;
+    printf("orin-fb-perf[%s]: n=%llu avg=%lluus max=%lluus last=%lluus bytes=%llu bw=%lluMiB/s presents=%u rej=%u gpu_fb=%u/%d vsync=%llu@%uHz\n",
+           tag,
+           static_cast<unsigned long long>(n),
+           static_cast<unsigned long long>(avgUs),
+           static_cast<unsigned long long>(maxUs),
+           static_cast<unsigned long long>(lastUs),
+           static_cast<unsigned long long>(totalBytes),
+           static_cast<unsigned long long>(mbps),
+           static_cast<unsigned>(native_legacy_present_count),
+           static_cast<unsigned>(native_legacy_swap_rejected_count),
+           static_cast<unsigned>(native_legacy_gpu_fallbacks),
+           static_cast<int>(native_legacy_gpu_last_status),
+           static_cast<unsigned long long>(native_legacy_vsync_events[1]),
+           static_cast<unsigned>(native_legacy_vsync_hz));
+}
+
 static volatile uint32_t gFbDumpStarted;
 static volatile uint64_t gFbDumpMaxLit;
 static uint32_t gFbDumpWidth, gFbDumpHeight;
@@ -415,6 +458,7 @@ static void orin_fb_dump_worker(void *, wait_result_t) {
     const volatile uint8_t *fb = reinterpret_cast<const volatile uint8_t *>(virt);
     printf("ORIN-FB-CAPTURE %ux%u rb=%llu presents=%u max_lit=%llu\n",
             w, h, rb, static_cast<unsigned>(native_legacy_present_count), gFbDumpMaxLit);
+    orin_fb_log_copy_stats("dump");
     // 1. Full desktop downsampled 8x8 (1920x1080 -> 240x135, lossless RGB888).
     orin_fb_dump_region("FULL", fb, fbLen, rb, w, h, 0u, 0u,
                         (w >= 8u) ? (w / 8u) : w, (h >= 8u) ? (h / 8u) : h, (w >= 8u) ? 8u : 1u);
@@ -539,6 +583,8 @@ void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
         printf("orin-fb: copy %u: %llu bytes in %llu us\n",
                static_cast<unsigned>(native_legacy_copy_n), bytes,
                frequency ? ticks * 1000000ULL / frequency : 0ULL);
+    } else if (orin_fb_perf_enabled() && (native_legacy_copy_n & 127u) == 0u) {
+        orin_fb_log_copy_stats("tick");
     }
 }
 
@@ -720,10 +766,13 @@ void native_legacy_display_probe(void) {
 
 void native_legacy_display_late_probe(void) {
     native_keystore_probe();
-    orin_ethernet_probe();
+    orin_platform_misc_start();
 #if defined(XNU_ORIN_NVIDIA_GPU) && XNU_ORIN_NVIDIA_GPU
     nvidia_gpu_probe();
 #endif
+    orin_ethernet_probe();
+    orin_hda_audio_probe();
+    orin_usb_xhci_probe();
 
     IOService *display = pendingLegacyDisplay;
     if (!display) { native_legacy_display_checkpoint(); return; }
@@ -816,8 +865,12 @@ void native_legacy_display_late_probe(void) {
                         orin_active_legacy_display = display;
                         orin_active_gop_nub = nub;
                         native_legacy_stage = 10u;
-                        unsigned gpu = 0;
+                        unsigned gpu = 0, half = 1, wc = 0, unitScale = 0, vsyncHz = 0;
                         PE_parse_boot_argn("fb-gpu", &gpu, sizeof(gpu));
+                        PE_parse_boot_argn("fb-half", &half, sizeof(half));
+                        PE_parse_boot_argn("legacy-gop-wc", &wc, sizeof(wc));
+                        PE_parse_boot_argn("offline-legacy-unit-scale", &unitScale, sizeof(unitScale));
+                        PE_parse_boot_argn("vsync", &vsyncHz, sizeof(vsyncHz));
                         if (gpu == 1u) {
                             IOService *handoff = native_gop_presenter_create();
                             IOService *home = IOService::getResourceService();
@@ -829,12 +882,16 @@ void native_legacy_display_late_probe(void) {
                             } else {
                                 if (handoffAttached) handoff->detach(home);
                                 OSSafeReleaseNULL(handoff);
+                                kprintf("OrinLegacyDisplay: NativeGOPPresenter handoff start failed\n");
                             }
                         }
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);
-                        kprintf("OrinLegacyDisplay: NativeLegacyDisplay published on %ux%u (fb-gpu=%u)\n",
-                                static_cast<unsigned>(video.v_width), static_cast<unsigned>(video.v_height), gpu);
+                        kprintf("OrinLegacyDisplay: NativeLegacyDisplay published on %ux%u rb=%llu pa=0x%llx fb-half=%u fb-gpu=%u handoff=%u wc=%u scale=%u vsync=%u\n",
+                                static_cast<unsigned>(video.v_width), static_cast<unsigned>(video.v_height),
+                                static_cast<unsigned long long>(video.v_rowBytes),
+                                static_cast<unsigned long long>(video.v_baseAddr),
+                                half, gpu, gpuHandoffPresenter ? 1u : 0u, wc, unitScale, vsyncHz);
                         native_legacy_display_checkpoint();
                         return;
                     }

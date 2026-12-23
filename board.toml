@@ -47,6 +47,8 @@ archives = [
   "build-orin-nvme-storage.py",
   "build-orin-board-services.py",
   "build-orin-nvidia-gpu.py",
+  "build-orin-audio.py --kernel-archive",
+  "build-orin-usb.py",
   "build-gop-legacy-display-27.py",
 ]
 
@@ -80,7 +82,7 @@ kernel_args = [
   "timebase-hz=24000000",
   "smp=1",
   "window-auto=0",
-  "memory-outside=0",
+  "memory-outside=1",
   "native-ufs-root=1",
   "apfs-boot-shim=1",
   "gpu-addon=1",
@@ -105,6 +107,9 @@ kernel_args = [
   "vsync=60",
   "ethernet=1",
   "nvidia-gpu=1",
+  "usb=1",
+  "audio=1",
+  "audio-force-pin=1",
   "disable-watchdogd=1",
   "aks=1",
   "aks-data-identity=2",
@@ -131,6 +136,8 @@ tool = "scripts/build-boot-runtime.py"
 target = "macos27"
 build = "26C5035r"
 data_seed_tool = "scripts/make-macos-data-seed.py"
+audio_tool = "scripts/build-orin-audio.py"
+audio_target = "arm64e-apple-macos27.0"
 # 100 GiB Data volume fits inside p18 (127 GiB) alongside ~13.0 GiB OS+SystemOS+App.
 data_gib = 100
 skip_setup = false
@@ -161,6 +168,14 @@ sleep-disabled = 1
 # Orin has no Apple CTRR; ml_unsafe_kernel_text_init() asserts without this /chosen property.
 [adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0
+
+# Jetson Orin uses an un-notched rectangular external DP display; override Mac17,11 cutout/OLED flags.
+[adt.product.u32]
+artwork-device-subtype = 0
+partially-occluded-display = 0
+has-round-cornered-mac-display = 0
+oled-display = 0
+supports-burnin-mitigation = 0
 
 [package]
 unixnu = "../UniXNU"

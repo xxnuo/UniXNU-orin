@@ -47,6 +47,22 @@ def find_llvm_objcopy():
     raise SystemExit('build-orin-board-services.py: llvm-objcopy not found (brew install llvm@22)')
 
 
+def find_tegra_bpmp_dir(unixnu=None):
+    candidates = []
+    env_dir = os.environ.get('UNIXNU_TEGRA_COMMON_DIR')
+    if env_dir:
+        candidates.append(Path(env_dir))
+    if unixnu is not None:
+        candidates.append(Path(unixnu).resolve().parent / 'UniXNU-tegra234-common')
+    for parent in (ROOT, *ROOT.parents):
+        candidates.append(parent / 'UniXNU-tegra234-common')
+    for repo in candidates:
+        p = repo / 'kits/Tegra234Platform'
+        if (p / 'TegraBpmp.h').is_file() and (p / 'TegraBpmp.c').is_file():
+            return p
+    raise SystemExit('build-orin-board-services.py: UniXNU-tegra234-common/kits/Tegra234Platform not found')
+
+
 def macho(data):
     magic, cpu, _, _, count = struct.unpack_from('<5I', data)
     require(magic == 0xfeedfacf and cpu == 0x100000c, 'Expected arm64 Mach-O object')
@@ -139,14 +155,18 @@ def main():
         required = [
             pkg / 'OrinKeyStore.cpp',
             pkg / 'OrinEthernet.cpp',
+            pkg / 'OrinRtl8125.h',
+            pkg / 'OrinPlatformMisc.cpp',
+            pkg / 'OrinPlatformMisc.h',
             Path(__file__).resolve().with_name('net-ether-26C5035r.json'),
             unixnu / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
             unixnu / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
         ]
         missing = [str(p) for p in required if not p.is_file()]
+        bpmp_dir = find_tegra_bpmp_dir(unixnu)
         if missing:
             parser.error('missing required sources:\n  ' + '\n  '.join(missing))
-        print(f'Orin board services inputs PASS ({len(required)} files verified)')
+        print(f'Orin board services inputs PASS ({len(required)} files + {bpmp_dir}/TegraBpmp.{{h,c}} verified)')
         return
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -202,12 +222,15 @@ def main():
     if not (ionet_include / 'network').exists():
         (ionet_include / 'network').symlink_to(ionet)
 
+    bpmp_dir = find_tegra_bpmp_dir()
     eth_obj = eth_out / 'OrinEthernet.o'
     compile_cpp(
         record,
         kits / 'OrinEthernet.cpp',
         eth_obj,
         (
+            '-I', str(kits),
+            '-I', str(bpmp_dir),
             '-I', str(eth_out / 'include'),
             '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
             f'-DORIN_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
@@ -281,9 +304,13 @@ def main():
         eth_late,
     ])
 
+    # 3. OrinPlatformMisc (Tegra234 RTC wall clock helper).
+    misc_obj = out / 'OrinPlatformMisc.o'
+    compile_cpp(record, kits / 'OrinPlatformMisc.cpp', misc_obj, ('-I', str(kits)))
+
     archive = out / 'libOrinBoardServices.a'
     archive.unlink(missing_ok=True)
-    objects = [ks_obj, keyevents_late, eth_late, eth_out / 'eth-bindings.o', eth_out / 'eth-addresses.o']
+    objects = [ks_obj, keyevents_late, eth_late, eth_out / 'eth-bindings.o', eth_out / 'eth-addresses.o', misc_obj]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     report = {
         'archive': str(archive),
@@ -295,6 +322,9 @@ def main():
             for p in (
                 kits / 'OrinKeyStore.cpp',
                 kits / 'OrinEthernet.cpp',
+                kits / 'OrinRtl8125.h',
+                kits / 'OrinPlatformMisc.cpp',
+                kits / 'OrinPlatformMisc.h',
                 ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
                 ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
                 ROOT / 'scripts' / eth_abi_path.name,

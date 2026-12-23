@@ -57,6 +57,7 @@ os:patches/xnu-12377/memwired-booter-size-accounting.patch
 os:patches/xnu-12377/memwired-cs-lazy-page-chunks.patch
 os:patches/xnu-12377/platform-error-name-address.patch
 os:patches/xnu-12377/window-outside-memory-adoption.patch
+soc:patches/xnu-12377/0013-arm64-orin-60g-ram-vm-compressor.patch
 os:patches/xnu-12377/contig-search-report.patch
 os:patches/xnu-12377/kmem-alloc-failure-report.patch
 os:patches/xnu-12377/macos-4k-zone-va-budget.patch

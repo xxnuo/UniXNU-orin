@@ -114,6 +114,42 @@ clear_stale_icon_caches() {
     /bin/echo "orin-desktop-prep: icon-cache-cleared" >/dev/console 2>/dev/null || :
 }
 
+clear_stale_gestalt_cache() {
+    removed=0
+    for f in \
+        /private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist \
+        /Library/Preferences/com.apple.MobileGestalt.plist; do
+        if [ -e "$f" ]; then
+            /bin/rm -f "$f" 2>/dev/null || :
+            removed=1
+        fi
+    done
+    if [ "$removed" -eq 1 ]; then
+        /bin/echo "orin-desktop-prep: gestalt-cache-cleared" >/dev/console 2>/dev/null || :
+    fi
+    return 0
+}
+
+enable_sshd() {
+    plist=/System/Library/LaunchDaemons/ssh.plist
+    if [ ! -f "$plist" ]; then
+        /bin/echo "orin-desktop-prep: sshd-missing" >/dev/console 2>/dev/null || :
+        return 0
+    fi
+    /bin/launchctl enable system/com.openssh.sshd 2>/dev/null || :
+    if /bin/launchctl print system/com.openssh.sshd >/dev/null 2>&1; then
+        /bin/echo "orin-desktop-prep: sshd-already-loaded" >/dev/console 2>/dev/null || :
+        return 0
+    fi
+    if /bin/launchctl bootstrap system "$plist" 2>/dev/null || \
+       /bin/launchctl load -w "$plist" 2>/dev/null; then
+        /bin/echo "orin-desktop-prep: sshd-enabled" >/dev/console 2>/dev/null || :
+    else
+        /bin/echo "orin-desktop-prep: sshd-enable-failed" >/dev/console 2>/dev/null || :
+    fi
+    return 0
+}
+
 /bin/launchctl setenv CI_ENABLE_MPS 0 2>/dev/null || :
 for svc in com.apple.ReportMemoryException com.apple.WorkflowKit.BackgroundShortcutRunner com.apple.BackgroundShortcutRunner com.apple.siriactionsd; do
     /bin/launchctl disable "system/$svc" 2>/dev/null || :
@@ -124,6 +160,8 @@ done
 /usr/bin/pkill -9 -x BackgroundShortcutRunner 2>/dev/null || :
 ensure_app_cryptex || :
 clear_stale_icon_caches || :
+clear_stale_gestalt_cache || :
+enable_sshd || :
 /bin/echo "orin-desktop-prep: ready" >/dev/console 2>/dev/null || :
 
 (

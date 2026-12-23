@@ -412,6 +412,13 @@ extern "C" void orin_fb_maybe_start_dump(uint64_t litPixels, uint32_t width, uin
 
     nld_src = patch_once(
         nld_src,
+        '''        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {''',
+        '''        if(nativeFull && !gpuBypass && !b3a8 && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {''',
+        'kickOnce skip b3a8 gpu offer',
+    )
+
+    nld_src = patch_once(
+        nld_src,
         '''        if(!nativeFull) {
             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));
