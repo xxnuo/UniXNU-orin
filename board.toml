@@ -79,7 +79,7 @@ title = "UniXNU (macOS 27.3 - Orin)"
 timeout = 2
 root_policies = "{tree}/build/tegra-nvme-storage/root-policies.bin"
 kernel_args = [
-  "serial=3",
+  "serial=2",
   "tegra-tcu=1",
   "timebase-hz=24000000",
   "timebase-user=1",
@@ -104,11 +104,9 @@ kernel_args = [
   "legacy-gop-wc=1",
   "offline-key-events=1",
   "fb-half=2",
-  # Keep fb-gpu=0 (CPU WC present via legacy-gop-wc=1): fb-gpu=1 CE swap writes
-  # to 0x1035e00000 with SYSMEM_COH/big64k/inband-L2 leave the physical HDMI
-  # display black and cursor frozen even though WindowServer/HID/CGDisplayCreateImage
-  # stay alive. Do not re-enable fb-gpu=1 without physical monitor verification.
-  "fb-gpu=0",
+  # GPU CE scanout handoff uses SYSMEM_NCOH + VOLATILE GMMU mapping so writes
+  # bypass SCF and land directly in DRAM for Tegra234 display scanout.
+  "fb-gpu=1",
   "vsync=60",
   "vsync-fixed=1",
   "ethernet=1",

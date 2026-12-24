@@ -135,6 +135,8 @@ struct CpuGovernor {
 };
 
 volatile int gStarted = 0;
+int32_t gOrinGpuTempMc = 0;
+int gOrinGpuTempValid = 0;
 
 bool bootArgEnabled(const char *name) {
     unsigned val = 1u;
@@ -492,6 +494,10 @@ void platformMiscWorker(void *arg, wait_result_t wr) {
     const bool cpuOk = (readThermalTempMc(&bpmp, kTegraThermalZoneCpu, &cpuMc) == 0);
     const bool gpuOk = (readThermalTempMc(&bpmp, kTegraThermalZoneGpu, &gpuMc) == 0);
     const bool tjOk = (readThermalTempMc(&bpmp, kTegraThermalZoneTjMax, &tjMc) == 0);
+    if (gpuOk) {
+        __atomic_store_n(&gOrinGpuTempMc, gpuMc, __ATOMIC_RELAXED);
+        __atomic_store_n(&gOrinGpuTempValid, 1, __ATOMIC_RELEASE);
+    }
     MISC_LOG("OrinPlatformMisc: thermal cpu=%d.%dC(ok=%u) gpu=%d.%dC(ok=%u) tj=%d.%dC(ok=%u)\n",
              cpuMc / 1000, (cpuMc < 0 ? -cpuMc : cpuMc) % 1000 / 100, cpuOk ? 1u : 0u,
              gpuMc / 1000, (gpuMc < 0 ? -gpuMc : gpuMc) % 1000 / 100, gpuOk ? 1u : 0u,
@@ -553,6 +559,11 @@ void platformMiscWorker(void *arg, wait_result_t wr) {
         bool valid = (readThermalTempMc(&bpmp, kTegraThermalZoneTjMax, &hotMc) == 0);
         if (!valid) {
             valid = (readThermalTempMc(&bpmp, kTegraThermalZoneCpu, &hotMc) == 0);
+        }
+        int32_t loopGpuMc = 0;
+        if (readThermalTempMc(&bpmp, kTegraThermalZoneGpu, &loopGpuMc) == 0) {
+            __atomic_store_n(&gOrinGpuTempMc, loopGpuMc, __ATOMIC_RELAXED);
+            __atomic_store_n(&gOrinGpuTempValid, 1, __ATOMIC_RELEASE);
         }
         if (govOn) cpuGovernorStep(&gov, hotMc, valid);
         if (!fanOn) {
@@ -634,6 +645,13 @@ extern "C" int orin_rtc_sync_wall_clock(void) {
     MISC_LOG("OrinPlatformMisc: rtc synced epoch=%llu.%06u\n",
              static_cast<unsigned long long>(sec), usec);
     return 0;
+}
+
+extern "C" bool orin_get_gpu_temp_mc(int32_t *out_mc) {
+    if (!out_mc) return false;
+    if (!__atomic_load_n(&gOrinGpuTempValid, __ATOMIC_ACQUIRE)) return false;
+    *out_mc = __atomic_load_n(&gOrinGpuTempMc, __ATOMIC_RELAXED);
+    return true;
 }
 
 extern "C" void orin_platform_misc_start(void) {

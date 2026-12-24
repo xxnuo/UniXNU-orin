@@ -262,6 +262,7 @@ extern "C" {
 int orin_rtc_read_epoch(uint64_t *out_sec, uint32_t *out_usec);
 int orin_rtc_sync_wall_clock(void);
 void orin_platform_misc_start(void);
+bool orin_get_gpu_temp_mc(int32_t *out_mc);
 
 #ifdef __cplusplus
 }
