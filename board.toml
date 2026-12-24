@@ -120,7 +120,9 @@ kernel_args = [
   "no-lc=1",
   "disable-watchdogd=1",
   "aks=1",
+  "aks-sls=3",
   "aks-data-identity=2",
+  "aks-keybag=1",
   # Keep ci-mps=0 and DCE Stage2 display toggles (orin-hw-vblank/orin-hw-cursor)
   # opt-in until visually verified on physical HDMI output alongside fb-gpu=0.
   "ci-mps=0",
@@ -184,6 +186,11 @@ sleep-disabled = 1
 kernel-ctrr-to-be-enabled = 0
 
 # Jetson Orin uses an un-notched rectangular external DP display; override Mac17,11 cutout/OLED flags.
+[adt.product.string]
+# Chip name shown in About This Mac / System Information ("Chip") and machdep.cpu.brand_string
+# (aligned with UniXNU-sheng 58f8ebb3; hw.cpufamily remains unknown).
+product-soc-name = "NVIDIA Tegra234 Orin"
+
 [adt.product.u32]
 artwork-device-subtype = 0
 partially-occluded-display = 0

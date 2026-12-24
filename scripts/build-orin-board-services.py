@@ -351,9 +351,12 @@ def main():
     wifi_probe_obj = out / 'OrinWifiProbe.o'
     compile_cpp(record, kits / 'OrinWifiProbe.cpp', wifi_probe_obj, ('-I', str(kits), '-I', str(bpmp_dir)))
 
-    # 5. OrinBuiltinBootArgs (static kernel-only PE_builtin_boot_args[]).
+    # 5. OrinBuiltinBootArgs (static kernel-only PE_builtin_boot_args[]) +
+    #    OrinFairPlayIdentity (deterministic serial/MLB/FairPlay identity).
     bargs_obj = out / 'OrinBuiltinBootArgs.o'
     compile_cpp(record, kits / 'OrinBuiltinBootArgs.cpp', bargs_obj, ('-I', str(kits)))
+    fp_id_obj = out / 'OrinFairPlayIdentity.o'
+    compile_cpp(record, kits / 'OrinFairPlayIdentity.cpp', fp_id_obj, ('-I', str(kits)))
 
     # 6. OrinBluetoothHost (/dev/rtkbt_host <-> QcaBluetooth qbt_tty.c /dev/cu.BLTH).
     qca_bt_dir = find_qca_bt_dir()
@@ -370,7 +373,7 @@ def main():
     archive = out / 'libOrinBoardServices.a'
     archive.unlink(missing_ok=True)
     objects = [ks_obj, keyevents_late, eth_late, eth_out / 'eth-bindings.o', eth_out / 'eth-addresses.o',
-               misc_obj, wifi_probe_obj, bargs_obj, qbt_tty_obj, bt_host_obj]
+               misc_obj, wifi_probe_obj, bargs_obj, fp_id_obj, qbt_tty_obj, bt_host_obj]
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     report = {
         'archive': str(archive),
@@ -388,6 +391,8 @@ def main():
                 kits / 'OrinWifiProbe.cpp',
                 kits / 'OrinWifiRtw89.h',
                 kits / 'OrinBuiltinBootArgs.cpp',
+                kits / 'OrinFairPlayIdentity.cpp',
+                kits / 'OrinFairPlayIdentity.h',
                 kits / 'OrinBluetoothHost.c',
                 kits / 'OrinBluetoothIoctl.h',
                 qca_bt_dir / 'src/qbt_tty.c',
