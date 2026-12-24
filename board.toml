@@ -47,6 +47,7 @@ archives = [
   "build-orin-nvme-storage.py",
   "build-orin-board-services.py",
   "build-orin-nvidia-gpu.py",
+  "build-orin-video.py",
   "build-orin-audio.py --kernel-archive",
   "build-orin-usb.py",
   "build-orin-wifi.py",
@@ -116,7 +117,10 @@ kernel_args = [
   "disable-watchdogd=1",
   "aks=1",
   "aks-data-identity=2",
-  "ci-mps=0",
+  "ci-mps=1",
+  "orin-hw-vblank=5",
+  "orin-hw-cursor=1",
+  "orin-video=1",
 ]
 
 # Signed-text fixups (26C5035r, matched against UniXNU-sheng/board.toml):

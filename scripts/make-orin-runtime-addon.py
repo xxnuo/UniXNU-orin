@@ -150,7 +150,11 @@ enable_sshd() {
     return 0
 }
 
-/bin/launchctl setenv CI_ENABLE_MPS 0 2>/dev/null || :
+if /usr/sbin/sysctl -n kern.bootargs 2>/dev/null | /usr/bin/grep -q 'ci-mps=0'; then
+    /bin/launchctl setenv CI_ENABLE_MPS 0 2>/dev/null || :
+else
+    /bin/launchctl setenv CI_ENABLE_MPS 1 2>/dev/null || :
+fi
 for svc in com.apple.ReportMemoryException com.apple.WorkflowKit.BackgroundShortcutRunner com.apple.BackgroundShortcutRunner com.apple.siriactionsd; do
     /bin/launchctl disable "system/$svc" 2>/dev/null || :
     /bin/launchctl disable "user/501/$svc" 2>/dev/null || :

@@ -6,14 +6,13 @@
 // kperf-static-if-builtin-args.patch).
 //
 // Keeps unixnu.toml kernel_args well below DarwinBoot's 980-byte budget.
-// Userspace-read switches (such as ci-mps=0) remain in board.toml kernel_args.
+// Userspace-read switches (such as ci-mps=1) remain in board.toml kernel_args.
 
 extern "C" char PE_builtin_boot_args[] =
     "sched_preemption_disable_debug_mode=0 "
     "interrupt-masked-debug-mode=0 "
     "validation_disables=0x3ddfc "
     "acm_fastsim=1 "
-    "exec-env=iconservicesagent:CI_ENABLE_MPS=0 "
     "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,"
     "identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,"
     "ControlCenter,wifip2pd,Weather,WeatherWidget";
