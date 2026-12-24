@@ -104,7 +104,11 @@ kernel_args = [
   "legacy-gop-wc=1",
   "offline-key-events=1",
   "fb-half=2",
-  "fb-gpu=1",
+  # Keep fb-gpu=0 (CPU WC present via legacy-gop-wc=1): fb-gpu=1 CE swap writes
+  # to 0x1035e00000 with SYSMEM_COH/big64k/inband-L2 leave the physical HDMI
+  # display black and cursor frozen even though WindowServer/HID/CGDisplayCreateImage
+  # stay alive. Do not re-enable fb-gpu=1 without physical monitor verification.
+  "fb-gpu=0",
   "vsync=60",
   "vsync-fixed=1",
   "ethernet=1",
@@ -117,9 +121,9 @@ kernel_args = [
   "disable-watchdogd=1",
   "aks=1",
   "aks-data-identity=2",
-  "ci-mps=1",
-  "orin-hw-vblank=5",
-  "orin-hw-cursor=1",
+  # Keep ci-mps=0 and DCE Stage2 display toggles (orin-hw-vblank/orin-hw-cursor)
+  # opt-in until visually verified on physical HDMI output alongside fb-gpu=0.
+  "ci-mps=0",
   "orin-video=1",
 ]
 

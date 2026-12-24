@@ -934,7 +934,7 @@ static bool startDceStage2Scanout(OrinDisplayState &st, uint32_t activeHead) {
 
     // 2b. Allocate NVC67D_CORE_CHANNEL_DMA before satellite channels (NVC67E/NVC67A require Core
     // per disp_channel.c:506 / nvkms-evo.c:5300). No Core UPDATE is pushed, preserving UEFI modeset.
-    if (st.flipMode == 1U || st.flipMode >= 3U) {
+    if (st.flipMode == 1U || st.flipMode >= 3U || st.cursorMode != 0U) {
         st.corePbDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, dmaOpts, 4096U, 0x000000FFFFFFF000ULL);
         if (st.corePbDesc && st.corePbDesc->prepare(kIODirectionInOut) == kIOReturnSuccess) {
