@@ -120,11 +120,13 @@ void native_gpu_trace_record(uint32_t event, uint32_t pid,
     (void)count;
 }
 
+extern int orin_display_vblank_register(void (*cb)(void *), void *ctx);
+extern void orin_display_vblank_arm(bool enable);
+extern uint64_t orin_display_vblank_last_abs(void);
+extern uint32_t orin_display_smmu_map(unsigned slot, const uint64_t *pages, unsigned count);
+
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
-    (void)slot;
-    (void)pages;
-    (void)count;
-    return 0;
+    return orin_display_smmu_map(slot, pages, count);
 }
 
 volatile uint32_t native_ufs_dpu_state = 0;
@@ -136,17 +138,15 @@ void sheng_display_standby_notify(bool off) {
 void sheng_display_standby_wait_awake(void) {}
 
 void sheng_dpu_vblank_arm(bool enable) {
-    (void)enable;
+    orin_display_vblank_arm(enable);
 }
 
 uint64_t sheng_dpu_vblank_last_abs(void) {
-    return 0;
+    return orin_display_vblank_last_abs();
 }
 
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
-    (void)cb;
-    (void)ctx;
-    return -1;
+    return orin_display_vblank_register(cb, ctx);
 }
 
 void sheng_gpu_note_display_wait(void) {}

@@ -17,6 +17,8 @@
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 
+#include "OrinDisplayVblank.h"
+
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -278,7 +280,7 @@ static void orin_fb_log_copy_stats(const char *tag) {
     const uint64_t mbps = (freq && sumTicks)
         ? (totalBytes / (1024ULL * 1024ULL)) * freq / sumTicks
         : 0ULL;
-    printf("orin-fb-perf[%s]: n=%llu avg=%lluus max=%lluus last=%lluus bytes=%llu bw=%lluMiB/s presents=%u rej=%u gpu_fb=%u/%d vsync=%llu@%uHz\n",
+    printf("orin-fb-perf[%s]: n=%llu avg=%lluus max=%lluus last=%lluus bytes=%llu bw=%lluMiB/s presents=%u rej=%u gpu_fb=%u/%d vsync=%llu@%uHz hwvb(mode=%u irq=%llu dpca=%llu)\n",
            tag,
            static_cast<unsigned long long>(n),
            static_cast<unsigned long long>(avgUs),
@@ -291,7 +293,10 @@ static void orin_fb_log_copy_stats(const char *tag) {
            static_cast<unsigned>(native_legacy_gpu_fallbacks),
            static_cast<int>(native_legacy_gpu_last_status),
            static_cast<unsigned long long>(native_legacy_vsync_events[1]),
-           static_cast<unsigned>(native_legacy_vsync_hz));
+           static_cast<unsigned>(native_legacy_vsync_hz),
+           static_cast<unsigned>(orin_disp_vblank_mode),
+           static_cast<unsigned long long>(orin_disp_vblank_irqs),
+           static_cast<unsigned long long>(orin_disp_vblank_dpca_ticks));
 }
 
 static volatile uint32_t gFbDumpStarted;
@@ -591,14 +596,61 @@ void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
 }
 
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes) {
-    native_legacy_transfer_calls = native_legacy_transfer_calls + 1;
+    const uint32_t n = native_legacy_transfer_calls + 1u;
+    native_legacy_transfer_calls = n;
     native_legacy_transfer_status = status;
     native_legacy_transfer_request = reinterpret_cast<uintptr_t>(request);
     native_legacy_transfer_bytes = bytes;
+    if (orin_disp_vblank_mode != 0u && (n == 1u || n == 60u || n == 300u)) {
+        IOLog("orin-disp: runtime xfer#%u presents=%u vsyncEv=(%llu,%llu,%llu,%llu,%llu,%llu)@%uHz hwvb(mode=%u irqs=%llu reg=%u armOn=%u armed=%u flips=%llu noncontig=%llu)\n",
+              n,
+              static_cast<unsigned>(native_legacy_present_count),
+              static_cast<unsigned long long>(native_legacy_vsync_events[0]),
+              static_cast<unsigned long long>(native_legacy_vsync_events[1]),
+              static_cast<unsigned long long>(native_legacy_vsync_events[2]),
+              static_cast<unsigned long long>(native_legacy_vsync_events[3]),
+              static_cast<unsigned long long>(native_legacy_vsync_events[4]),
+              static_cast<unsigned long long>(native_legacy_vsync_events[5]),
+              static_cast<unsigned>(native_legacy_vsync_hz),
+              static_cast<unsigned>(orin_disp_vblank_mode),
+              static_cast<unsigned long long>(orin_disp_vblank_irqs),
+              static_cast<unsigned>(orin_disp_vblank_reg_calls),
+              static_cast<unsigned>(orin_disp_vblank_arm_on),
+              static_cast<unsigned>(orin_disp_vblank_armed_now),
+              static_cast<unsigned long long>(orin_disp_stage2_flips),
+              static_cast<unsigned long long>(orin_disp_stage2_noncontig));
+    }
 }
 
 bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                              uint32_t width, uint32_t height, uint32_t format) {
+    static volatile uint32_t gLoggedSurfGeo = 0u;
+    if (orin_disp_vblank_mode != 0u && memory &&
+        __atomic_exchange_n(&gLoggedSurfGeo, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        const IOByteCount totalLen = memory->getLength();
+        uint32_t segCount = 0u;
+        uint64_t firstPa = 0ULL;
+        IOByteCount firstLen = 0u;
+        bool contig = true;
+        uint64_t expectedNextPa = 0ULL;
+        if (memory->prepare() == kIOReturnSuccess) {
+            for (IOByteCount off = 0u; off < totalLen && segCount < 4096u;) {
+                IOByteCount segLen = 0u;
+                const addr64_t pa = memory->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+                if (!pa || !segLen) { contig = false; break; }
+                if (segCount == 0u) { firstPa = pa; firstLen = segLen; }
+                else if (pa != expectedNextPa) { contig = false; }
+                expectedNextPa = pa + segLen;
+                off += segLen;
+                ++segCount;
+            }
+            memory->complete();
+        }
+        IOLog("orin-disp: WindowServer IOSurface geo %ux%u stride=%llu fmt=0x%x len=%llu segs=%u contig=%u pa0=0x%llx seg0=%llu\n",
+              width, height, static_cast<unsigned long long>(stride), format,
+              static_cast<unsigned long long>(totalLen), segCount, contig ? 1u : 0u,
+              static_cast<unsigned long long>(firstPa), static_cast<unsigned long long>(firstLen));
+    }
     return gpuHandoffPresenter &&
            native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
 }
@@ -861,6 +913,11 @@ void native_legacy_display_late_probe(void) {
                     native_legacy_probe_match = (phase != 4u || dtAttached) && display->probe(nub, &score) == display;
                     if (native_legacy_probe_match) attached = display->attach(nub);
                     if (attached) {
+                        orin_display_probe(static_cast<uint32_t>(video.v_width),
+                                           static_cast<uint32_t>(video.v_height),
+                                           video.v_baseAddr,
+                                           video.v_rowBytes * video.v_height,
+                                           video.v_rowBytes);
                         native_legacy_stage = 5u;
                         started = display->start(nub);
                         native_legacy_start_result = started;
