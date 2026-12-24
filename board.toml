@@ -104,9 +104,10 @@ kernel_args = [
   "legacy-gop-wc=1",
   "offline-key-events=1",
   "fb-half=2",
-  # GPU CE scanout handoff uses SYSMEM_NCOH + VOLATILE GMMU mapping so writes
-  # bypass SCF and land directly in DRAM for Tegra234 display scanout.
-  "fb-gpu=1",
+  # Keep fb-gpu=0: even with SYSMEM_NCOH + VOLATILE + FOR_CPU L2 flush,
+  # GA10B CE writes to UEFI GOP carveout 0x1035E00000 still leave physical HDMI
+  # frozen/black on Orin. Never enable fb-gpu=1 without CPU readback proof of 0x1035E00000.
+  "fb-gpu=0",
   "vsync=60",
   "vsync-fixed=1",
   "ethernet=1",
