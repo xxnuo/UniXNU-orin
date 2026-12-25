@@ -37,6 +37,7 @@ static constexpr uint32_t kDceBootCompleteBit    = 1U << 0;     // dce-interface
 static constexpr uint64_t kSmmuIsoBase           = 0x10000000ULL;
 static constexpr uint64_t kSmmuNiso0Base         = 0x12000000ULL;
 static constexpr uint64_t kSmmuMapBytes          = 0x00020000ULL; // GR0 + GR1 (128 KiB)
+static constexpr uint64_t kSmmuIsoFullSpan       = 0x01000000ULL; // Full Tegra234 smmu_iso aperture (16 MiB)
 static constexpr uint16_t kSidIsoNvdisplay       = 0x01U;         // TEGRA234_SID_ISO_NVDISPLAY (non-coherent)
 static constexpr uint16_t kSidNisoNvdisplay      = 0x07U;         // TEGRA234_SID_NVDISPLAY (coherent)
 static constexpr uint16_t kSidDce                = 0x08U;         // TEGRA234_SID_DCE
@@ -150,6 +151,7 @@ static constexpr uint32_t kCursUpdateReleaseElv   = 1U << 0;
 static constexpr uint32_t kSmmuScr0               = 0x0000U;
 static constexpr uint32_t kSmmuIdr0               = 0x0020U;
 static constexpr uint32_t kSmmuIdr1               = 0x0024U;
+static constexpr uint32_t kSmmuIdr2               = 0x0028U;
 static constexpr uint32_t kSmmuGfsr               = 0x0048U;
 static constexpr uint32_t kSmmuGfsynr0            = 0x0050U;
 static constexpr uint32_t kSmmuSmrBase            = 0x0800U;
@@ -157,15 +159,49 @@ static constexpr uint32_t kSmmuS2crBase           = 0x0C00U;
 
 static constexpr uint32_t kSmmuScr0ClientPd       = 1U << 0;
 static constexpr uint32_t kSmmuScr0ExidEnable     = 1U << 3;
+static constexpr uint32_t kSmmuScr0Usfcfg         = 1U << 10; // 0 = bypass unmatched streams
 static constexpr uint32_t kSmmuIdr0Exids          = 1U << 8;
+static constexpr uint32_t kSmmuIdr0S1ts           = 1U << 30;
 static constexpr uint32_t kSmmuIdr0NumSmrgMask    = 0xFFU;
+static constexpr uint32_t kSmmuIdr1NumCbMask      = 0xFFU;
+static constexpr uint32_t kSmmuIdr1NumS2cbShift   = 16U;
+static constexpr uint32_t kSmmuIdr1NumS2cbMask    = 0xFFU;
+static constexpr uint32_t kSmmuIdr1NumPageNdxShift = 28U;
+static constexpr uint32_t kSmmuIdr1PageSize64k    = 1U << 31;
+static constexpr uint32_t kSmmuIdr2Ptfsv8_4k      = 1U << 12;
 static constexpr uint32_t kSmmuSmrValid           = 1U << 31;
 static constexpr uint32_t kSmmuS2crExidValid      = 1U << 11;
+static constexpr uint32_t kSmmuS2crCbIdxMask      = 0xFFU;
 static constexpr uint32_t kSmmuS2crTypeShift      = 16U;
 static constexpr uint32_t kSmmuS2crTypeMask       = 0x3U;
 static constexpr uint32_t kSmmuS2crTypeTrans      = 0U;
 static constexpr uint32_t kSmmuS2crTypeBypass     = 1U;
 static constexpr uint32_t kSmmuS2crTypeFault      = 2U;
+
+// SMMU-500 GR1 / Context Bank offsets (verified against ArmSmmu4KProgram.c / ArmSmmu4KContext.c)
+static constexpr uint32_t kSmmuGr1Cba2rOff        = 0x0800U;
+static constexpr uint32_t kSmmuCbSctlr            = 0x000U;
+static constexpr uint32_t kSmmuCbTcr2             = 0x010U;
+static constexpr uint32_t kSmmuCbTtbr0            = 0x020U;
+static constexpr uint32_t kSmmuCbTtbr1            = 0x028U;
+static constexpr uint32_t kSmmuCbTcr              = 0x030U;
+static constexpr uint32_t kSmmuCbMair0            = 0x038U;
+static constexpr uint32_t kSmmuCbMair1            = 0x03CU;
+static constexpr uint32_t kSmmuCbFsr              = 0x058U;
+static constexpr uint32_t kSmmuCbFar              = 0x060U;
+static constexpr uint32_t kSmmuCbTlbiasid         = 0x610U;
+static constexpr uint32_t kSmmuCbTlbiall          = 0x618U;
+static constexpr uint32_t kSmmuCbTlbsync          = 0x7F0U;
+static constexpr uint32_t kSmmuCbTlbstatus        = 0x7F4U;
+static constexpr uint32_t kSmmuCbFsrFaultMask     = 0xC00001FEU;
+static constexpr uint32_t kSmmuCbarS1S2Bypass     = 0x1F300U; // Stage-1 translation, Stage-2 bypass
+static constexpr uint32_t kSmmuCba2rVa64          = 0x1U;
+static constexpr uint32_t kSmmuCbSctlrEnable      = 0x1167U; // M=1, CFE/CFIE, ASIDPNE, continue-after-fault
+static constexpr uint32_t kSmmuCbMair0NcWb        = 0x0000FF44U;
+// 39-bit VA (T0SZ=25, 3-level 4K), TG0=4K, TG1=4K, EPD1=1, non-coherent walk (0x2000).
+static constexpr uint32_t kSmmuCbTcr39Bit4k       = (2U << 30) | (1U << 23) | 0x2000U | (64U - 39U);
+// PASize=2 (40-bit OAS), AS=1 (16-bit ASID), SEP=7.
+static constexpr uint32_t kSmmuCbTcr2Oa40         = (7U << 15) | (1U << 4) | 2U;
 
 // ---------------------------------------------------------------------------
 // Generic MMIO Callback Table (enables deterministic Linux host unit tests)
@@ -540,6 +576,13 @@ static inline SmmuSidReport inspectSmmu500Sid(const MmioOps &io, uint16_t stream
 
 // ARMv8-A Stage-1 4 KiB granule leaf PTE for non-coherent NVDisplay ISO DMA.
 // AttrIndx=0 (Normal-NC in MAIR0=0x44), AP[2:1]=10 (EL1 RO), SH=00 (Non-shareable), AF=1, type=Page(3).
+static constexpr uint64_t kSmmuIsoPteTable = 3ULL; // Valid L1/L2 Table Descriptor
+static constexpr uint64_t kSmmuIsoBlockRoNc =
+    (1ULL << 10) | // AF
+    (2ULL << 6)  | // AP[2:1] = Read-Only
+    (0ULL << 2)  | // AttrIndx = 0 (Normal-NC)
+    1ULL;          // Valid L2 2 MiB Block Descriptor
+
 static constexpr uint64_t kSmmuIsoPtePageRoNc =
     (1ULL << 10) | // AF
     (2ULL << 6)  | // AP[2:1] = Read-Only
@@ -548,11 +591,86 @@ static constexpr uint64_t kSmmuIsoPtePageRoNc =
 
 static constexpr uint32_t kScanoutSlots          = 4U;
 static constexpr uint32_t kScanoutSlotMaxPages   = 4096U; // 16 MiB per slot at 4 KiB pages
+static constexpr uint32_t kScanoutSlotL3Tables   = kScanoutSlotMaxPages / 512U; // 8 L3 tables (32 KiB) per slot
 static constexpr uint32_t kScanoutIovaBase       = 0x80000000U;
 static constexpr uint32_t kScanoutIovaSlotStride = 0x01000000U; // 16 MiB stride
 
 static inline uint32_t scanoutSlotIova(uint32_t slot) {
     return (slot < kScanoutSlots) ? (kScanoutIovaBase + slot * kScanoutIovaSlotStride) : 0U;
+}
+
+static inline uint32_t smmuPageSize(uint32_t idr1) {
+    return (idr1 & kSmmuIdr1PageSize64k) ? 0x10000U : 0x1000U;
+}
+
+static inline uint32_t smmuCbOffset(uint32_t idr1, uint32_t bank) {
+    const uint32_t pages = 1U << (((idr1 >> kSmmuIdr1NumPageNdxShift) & 0x7U) + 1U);
+    return (pages + bank) * smmuPageSize(idr1);
+}
+
+// Build 3-level (39-bit VA, 4 KiB granule) Stage-1 skeleton for smmu_iso SID 0x01:
+//   - Identity-maps [bootFbPhys, bootFbPhys + bootFbBytes) via 2 MiB L2 blocks so UEFI scanout never faults.
+//   - Hooks 4 x 16 MiB scanout slots [0x80000000..0x83FFFFFF] to l3All[4 * 4096].
+static inline bool buildSmmuIsoS1Tables(uint64_t *l1Table,
+                                        uint64_t *l2SlotsTable,
+                                        uint64_t l2SlotsPhys,
+                                        uint64_t *l2BootTable,
+                                        uint64_t l2BootPhys,
+                                        uint64_t *l3All,
+                                        uint64_t l3AllPhys,
+                                        uint64_t bootFbPhys,
+                                        uint64_t bootFbBytes) {
+    constexpr uint64_t kMaxTegraPa = (1ULL << 40);
+    constexpr uint64_t kVa39Limit  = (1ULL << 39);
+    constexpr uint64_t kL1Span     = (1ULL << 30);
+    constexpr uint64_t kL2Span     = (1ULL << 21);
+    if (!l1Table || !l2SlotsTable || !l2BootTable || !l3All || !bootFbPhys || !bootFbBytes) {
+        return false;
+    }
+    if ((l2SlotsPhys & 0xFFFULL) != 0ULL || (l2BootPhys & 0xFFFULL) != 0ULL || (l3AllPhys & 0xFFFULL) != 0ULL) {
+        return false;
+    }
+    if (l2SlotsPhys >= kMaxTegraPa || l2BootPhys >= kMaxTegraPa ||
+        l3AllPhys >= kMaxTegraPa || bootFbPhys >= kMaxTegraPa || bootFbBytes > kMaxTegraPa - bootFbPhys) {
+        return false;
+    }
+    const uint64_t fbStart = bootFbPhys & ~(kL2Span - 1ULL);
+    const uint64_t fbEndRaw = bootFbPhys + bootFbBytes;
+    const uint64_t fbEnd = (fbEndRaw + kL2Span - 1ULL) & ~(kL2Span - 1ULL);
+    if (fbEnd > kVa39Limit || fbStart >= fbEnd) {
+        return false;
+    }
+    const uint32_t fbL1 = static_cast<uint32_t>(fbStart >> 30);
+    const uint32_t fbL1End = static_cast<uint32_t>((fbEnd - 1ULL) >> 30);
+    const uint32_t slotL1 = static_cast<uint32_t>(kScanoutIovaBase >> 30);
+    // Keep table layout minimal: boot FB must lie inside a single 1 GiB region distinct from 0x80000000.
+    if (fbL1 != fbL1End || fbL1 == slotL1 || fbL1 >= 512U) {
+        return false;
+    }
+    for (uint32_t i = 0U; i < 512U; ++i) {
+        l1Table[i] = 0ULL;
+        l2SlotsTable[i] = 0ULL;
+        l2BootTable[i] = 0ULL;
+    }
+    for (uint32_t i = 0U; i < kScanoutSlots * kScanoutSlotMaxPages; ++i) {
+        l3All[i] = 0ULL;
+    }
+    // Identity-map UEFI boot framebuffer via 2 MiB Normal-NC RO blocks.
+    for (uint64_t pa = fbStart; pa < fbEnd; pa += kL2Span) {
+        const uint32_t l2Idx = static_cast<uint32_t>((pa & (kL1Span - 1ULL)) >> 21);
+        l2BootTable[l2Idx] = (pa & 0x0000FFFFFFE00000ULL) | kSmmuIsoBlockRoNc;
+    }
+    l1Table[fbL1] = (l2BootPhys & 0x0000FFFFFFFFF000ULL) | kSmmuIsoPteTable;
+    // Wire 4 x 16 MiB scanout slots (32 L3 pages = 128 KiB total) at 0x80000000..0x83FFFFFF.
+    for (uint32_t s = 0U; s < kScanoutSlots; ++s) {
+        const uint32_t baseL2 = s * kScanoutSlotL3Tables;
+        for (uint32_t b = 0U; b < kScanoutSlotL3Tables; ++b) {
+            const uint64_t l3Pa = l3AllPhys + (static_cast<uint64_t>(baseL2 + b) * 4096ULL);
+            l2SlotsTable[baseL2 + b] = (l3Pa & 0x0000FFFFFFFFF000ULL) | kSmmuIsoPteTable;
+        }
+    }
+    l1Table[slotL1] = (l2SlotsPhys & 0x0000FFFFFFFFF000ULL) | kSmmuIsoPteTable;
+    return true;
 }
 
 // Populate an L3 leaf page table slice for a scanout slot.

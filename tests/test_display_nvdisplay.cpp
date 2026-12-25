@@ -278,6 +278,24 @@ void testSmmuIsoInspectAndStage1Table() {
     const uint64_t badHigh[1] = {1ULL << 41};
     assert(buildSmmuIsoSlotLeaves(0U, badHigh, 1U, l3.data(), static_cast<uint32_t>(l3.size())) == 0U);
     assert(buildSmmuIsoSlotLeaves(kScanoutSlots, pages, 4U, l3.data(), static_cast<uint32_t>(l3.size())) == 0U);
+
+    // Build 3-level (39-bit VA, 4K granule) Stage-1 skeleton with 0x1035E00000 boot FB identity map.
+    static uint64_t l1[512], l2Slots[512], l2Boot[512], l3All[kScanoutSlots * kScanoutSlotMaxPages];
+    assert(smmuPageSize(kSmmuIdr1PageSize64k) == 0x10000U);
+    assert(smmuCbOffset(kSmmuIdr1PageSize64k | (2U << kSmmuIdr1NumPageNdxShift), 0U) == (8U * 0x10000U));
+    assert(buildSmmuIsoS1Tables(l1, l2Slots, 0x120001000ULL, l2Boot, 0x120002000ULL,
+                                l3All, 0x120010000ULL, 0x1035E00000ULL, 0x870000ULL));
+    assert(l1[2] == (0x120001000ULL | kSmmuIsoPteTable));
+    assert(l1[64] == (0x120002000ULL | kSmmuIsoPteTable));
+    // 0x1035E00000..0x1036670000 spans 5 x 2 MiB blocks starting at L2 index 0x1AF.
+    assert(l2Boot[0x1AF] == (0x1035E00000ULL | kSmmuIsoBlockRoNc));
+    assert(l2Boot[0x1B3] == (0x1036600000ULL | kSmmuIsoBlockRoNc));
+    assert(l2Boot[0x1B4] == 0ULL);
+    // Slot 2 starts at L2 index 16 -> l3All[16 * 512]
+    assert(l2Slots[16] == ((0x120010000ULL + 16ULL * 4096ULL) | kSmmuIsoPteTable));
+    // Reject boot FB in the same 1 GiB region as scanout slots (0x80000000).
+    assert(!buildSmmuIsoS1Tables(l1, l2Slots, 0x120001000ULL, l2Boot, 0x120002000ULL,
+                                 l3All, 0x120010000ULL, 0x80000000ULL, 0x870000ULL));
 }
 
 void testC67eFlipAndC67aCursorEncoders() {

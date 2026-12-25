@@ -79,12 +79,15 @@ title = "UniXNU (macOS 27.3 - Orin)"
 timeout = 2
 root_policies = "{tree}/build/tegra-nvme-storage/root-policies.bin"
 kernel_args = [
-  "serial=2",
+  # serial=0x11 (NO_IOLOG) avoids UART latency in production; use serial=2 or serial=3 for debug.
+  "serial=0x11",
   "tegra-tcu=1",
   "timebase-hz=24000000",
   "timebase-user=1",
   "smp=1",
   "armcpu-self-ipi=1",
+  # Pin GIC SGI hardware IPIs explicitly (guards against ArmCpu spi-ipi default changes).
+  "armcpu-spi-ipi=0",
   "window-auto=0",
   "memory-outside=1",
   "native-ufs-root=1",
@@ -102,6 +105,10 @@ kernel_args = [
   "offline-legacy-phase=4",
   "offline-legacy-cpu-present=1",
   "legacy-gop-wc=1",
+  # Tegra234 is dma-coherent: skip redundant per-frame 8.3/16.6 MiB flush_dcache64 on scanout copies.
+  "legacy-gop-coherent=1",
+  # Skip unchanged rows when writing WC scanout memory.
+  "fb-diff=1",
   "offline-key-events=1",
   "fb-half=2",
   # Keep fb-gpu=0: even with SYSMEM_NCOH + VOLATILE + FOR_CPU L2 flush,
@@ -122,8 +129,10 @@ kernel_args = [
   "aks-sls=3",
   "aks-data-identity=2",
   "aks-keybag=1",
-  # Keep ci-mps=0 and DCE Stage2 display toggles (orin-hw-vblank/orin-hw-cursor)
-  # opt-in until visually verified on physical HDMI output alongside fb-gpu=0.
+  # Keep ci-mps=0 and DCE Stage2 display toggles (orin-hw-vblank=5/orin-disp-flip=1/
+  # orin-disp-smmu=1/orin-hw-cursor=1) opt-in until visually verified on physical HDMI
+  # alongside fb-gpu=0. Note: orin-hw-vblank=5 alone never calls startDceStage2Scanout()
+  # or modifies DISP_INST_MEM (read-only GET_SCANLINE PLL, 16666 us / 0 ppm in wave-b112/115/116).
   "ci-mps=0",
   "orin-video=1",
 ]

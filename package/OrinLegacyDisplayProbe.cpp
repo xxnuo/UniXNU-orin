@@ -266,6 +266,127 @@ static bool orin_fb_perf_enabled(void) {
     return cached == 1;
 }
 
+static bool orin_fb_gpu_verify_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned v = 0;
+        cached = (PE_parse_boot_argn("fb-gpu-verify", &v, sizeof(v)) && v == 1u) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+// Opt-in fb-gpu=1 CPU readback self-diagnosis (fb-gpu-verify=1, first 4 CE presents):
+// compares sampled pixels in the live scanout buffer (0x1035E00000) against the source
+// IOSurface to separate GMMU/DRAM write failures from NVDisplay scanout stale reads.
+static constexpr uint32_t kNgpBgrx8888 = 1u; // matches NativeGOPWire.h
+static constexpr uint32_t kFbGpuVerifyMaxFrames = 4u;
+struct FbGpuVerifyState {
+    IOMemoryDescriptor *srcDesc;
+    uint64_t stride;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+    uint32_t doneCount;
+    bool pending;
+};
+static FbGpuVerifyState gFbGpuVerify;
+
+static void orin_fb_gpu_verify_capture(IOMemoryDescriptor *memory, uint64_t stride,
+                                       uint32_t width, uint32_t height, uint32_t format) {
+    if (!orin_fb_gpu_verify_enabled() || !memory) return;
+    if (__atomic_load_n(&gFbGpuVerify.doneCount, __ATOMIC_RELAXED) >= kFbGpuVerifyMaxFrames) return;
+    IOMemoryDescriptor *old = __atomic_exchange_n(&gFbGpuVerify.srcDesc, nullptr, __ATOMIC_ACQ_REL);
+    OSSafeReleaseNULL(old);
+    memory->retain();
+    gFbGpuVerify.stride = stride;
+    gFbGpuVerify.width = width;
+    gFbGpuVerify.height = height;
+    gFbGpuVerify.format = format;
+    __atomic_store_n(&gFbGpuVerify.pending, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFbGpuVerify.srcDesc, memory, __ATOMIC_RELEASE);
+}
+
+static void orin_fb_gpu_verify_check(void) {
+    if (!orin_fb_gpu_verify_enabled()) return;
+    if (!__atomic_exchange_n(&gFbGpuVerify.pending, false, __ATOMIC_ACQ_REL)) return;
+    IOMemoryDescriptor *desc = __atomic_exchange_n(&gFbGpuVerify.srcDesc, nullptr, __ATOMIC_ACQ_REL);
+    if (!desc) return;
+    const uint32_t idx = __atomic_fetch_add(&gFbGpuVerify.doneCount, 1u, __ATOMIC_RELAXED) + 1u;
+    const uintptr_t fbVirt = static_cast<uintptr_t>(native_legacy_gop_virtual);
+    const uint64_t fbPhys = native_legacy_gop_physical;
+    const uint64_t fbLen = native_legacy_gop_bytes;
+    const uint32_t w = gFbGpuVerify.width;
+    const uint32_t h = gFbGpuVerify.height;
+    const uint64_t srcStride = gFbGpuVerify.stride;
+    const uint32_t fmt = gFbGpuVerify.format;
+    PE_Video video = {};
+    const uint64_t fbStride = (!PE_current_console(&video) && video.v_rowBytes >= static_cast<uint64_t>(w) * 4u)
+        ? video.v_rowBytes : 0ULL;
+    if (!fbVirt || !fbLen || !fbStride || !w || !h) {
+        printf("fb-gpu-verify #%u: skipped (fbVirt=0x%llx fbPhys=0x%llx len=%llu rb=%llu %ux%u fmt=%u)\n",
+               idx, static_cast<unsigned long long>(fbVirt), static_cast<unsigned long long>(fbPhys),
+               static_cast<unsigned long long>(fbLen), static_cast<unsigned long long>(fbStride),
+               w, h, fmt);
+        desc->release();
+        return;
+    }
+    const uint64_t srcNeed = (h > 0u && srcStride >= static_cast<uint64_t>(w) * 4u)
+        ? (static_cast<uint64_t>(h - 1u) * srcStride + static_cast<uint64_t>(w) * 4u) : 0ULL;
+    IOMemoryMap *srcMap = (srcNeed > 0ULL) ? desc->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache) : nullptr;
+    if (!srcMap || !srcMap->getVirtualAddress() || srcMap->getLength() < srcNeed) {
+        printf("fb-gpu-verify #%u: src map failed (len=%llu need=%llu fmt=%u)\n",
+               idx, static_cast<unsigned long long>(srcMap ? srcMap->getLength() : 0ULL),
+               static_cast<unsigned long long>(srcNeed), fmt);
+        OSSafeReleaseNULL(srcMap);
+        desc->release();
+        return;
+    }
+    const uintptr_t srcBase = srcMap->getVirtualAddress();
+    uint32_t total = 0u, match = 0u, fbZero = 0u, srcNonZero = 0u, logged = 0u;
+    uint32_t sampleX[4] = {}, sampleY[4] = {}, sampleSrc[4] = {}, sampleFb[4] = {};
+    for (uint32_t gy = 0u; gy < 4u; ++gy) {
+        const uint32_t py = ((2u * gy + 1u) * h) / 8u;
+        for (uint32_t gx = 0u; gx < 4u; ++gx) {
+            const uint32_t px = ((2u * gx + 1u) * w) / 8u;
+            const uint64_t fbOff = static_cast<uint64_t>(py) * fbStride + static_cast<uint64_t>(px) * 4u;
+            if (fbOff + 4u > fbLen) continue;
+            // Use XNU flush_dcache64 on only the sampled 64-byte cachelines (safe on RO maps).
+            const uintptr_t fbAddr = fbVirt + static_cast<uintptr_t>(fbOff);
+            const uintptr_t fbLine = fbAddr & ~static_cast<uintptr_t>(63u);
+            flush_dcache64(static_cast<addr64_t>(fbLine), 64u, 0);
+            const uint32_t fbPx = *reinterpret_cast<const volatile uint32_t *>(fbAddr) & 0x00FFFFFFu;
+            if (fbPx == 0u) ++fbZero;
+            uint32_t srcPx = 0u;
+            if (fmt == kNgpBgrx8888) {
+                const uint64_t srcOff = static_cast<uint64_t>(py) * srcStride + static_cast<uint64_t>(px) * 4u;
+                const uintptr_t srcAddr = srcBase + static_cast<uintptr_t>(srcOff);
+                const uintptr_t srcLine = srcAddr & ~static_cast<uintptr_t>(63u);
+                flush_dcache64(static_cast<addr64_t>(srcLine), 64u, 0);
+                srcPx = *reinterpret_cast<const volatile uint32_t *>(srcAddr) & 0x00FFFFFFu;
+                if (srcPx != 0u) ++srcNonZero;
+                if (srcPx == fbPx) ++match;
+            }
+            if (logged < 4u && (srcPx != fbPx || (gx == 1u && gy == 1u))) {
+                sampleX[logged] = px; sampleY[logged] = py;
+                sampleSrc[logged] = srcPx; sampleFb[logged] = fbPx;
+                ++logged;
+            }
+            ++total;
+        }
+    }
+    const char *verdict = (fmt != kNgpBgrx8888) ? "non-bgra"
+        : (match == total ? "DRAM-OK(NVDisplay-stale?)" : (fbZero == total && srcNonZero > 0u ? "DRAM-ZERO(CE/GMMU-miss)" : "DRAM-MISMATCH"));
+    printf("fb-gpu-verify #%u: pa=0x%llx fmt=%u %s match=%u/%u srcNZ=%u fbZ=%u s0=(%u,%u:s=0x%06x/f=0x%06x) s1=(%u,%u:s=0x%06x/f=0x%06x) s2=(%u,%u:s=0x%06x/f=0x%06x) s3=(%u,%u:s=0x%06x/f=0x%06x)\n",
+           idx, static_cast<unsigned long long>(fbPhys), fmt, verdict,
+           match, total, srcNonZero, fbZero,
+           sampleX[0], sampleY[0], sampleSrc[0], sampleFb[0],
+           sampleX[1], sampleY[1], sampleSrc[1], sampleFb[1],
+           sampleX[2], sampleY[2], sampleSrc[2], sampleFb[2],
+           sampleX[3], sampleY[3], sampleSrc[3], sampleFb[3]);
+    srcMap->release();
+    desc->release();
+}
+
 static void orin_fb_log_copy_stats(const char *tag) {
     const uint64_t n = native_legacy_copy_n;
     if (!n) return;
@@ -602,8 +723,11 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, 
     native_legacy_transfer_status = status;
     native_legacy_transfer_request = reinterpret_cast<uintptr_t>(request);
     native_legacy_transfer_bytes = bytes;
+    if (status == kIOReturnSuccess) {
+        orin_fb_gpu_verify_check();
+    }
     if (orin_disp_vblank_mode != 0u && (n == 1u || n == 60u || n == 300u)) {
-        IOLog("orin-disp: runtime xfer#%u presents=%u vsyncEv=(%llu,%llu,%llu,%llu,%llu,%llu)@%uHz hwvb(mode=%u irqs=%llu reg=%u armOn=%u armed=%u flips=%llu noncontig=%llu)\n",
+        IOLog("orin-disp: runtime xfer#%u presents=%u vsyncEv=(%llu,%llu,%llu,%llu,%llu,%llu)@%uHz hwvb(mode=%u irqs=%llu cb=%llu reg=%u armOn=%u armed=%u flips=%llu noncontig=%llu smmu=%u)\n",
               n,
               static_cast<unsigned>(native_legacy_present_count),
               static_cast<unsigned long long>(native_legacy_vsync_events[0]),
@@ -615,11 +739,13 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, 
               static_cast<unsigned>(native_legacy_vsync_hz),
               static_cast<unsigned>(orin_disp_vblank_mode),
               static_cast<unsigned long long>(orin_disp_vblank_irqs),
+              static_cast<unsigned long long>(orin_disp_vblank_callbacks),
               static_cast<unsigned>(orin_disp_vblank_reg_calls),
               static_cast<unsigned>(orin_disp_vblank_arm_on),
               static_cast<unsigned>(orin_disp_vblank_armed_now),
               static_cast<unsigned long long>(orin_disp_stage2_flips),
-              static_cast<unsigned long long>(orin_disp_stage2_noncontig));
+              static_cast<unsigned long long>(orin_disp_stage2_noncontig),
+              static_cast<unsigned>(orin_disp_stage2_smmu));
     }
 }
 
@@ -652,8 +778,12 @@ bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t
               static_cast<unsigned long long>(totalLen), segCount, contig ? 1u : 0u,
               static_cast<unsigned long long>(firstPa), static_cast<unsigned long long>(firstLen));
     }
-    return gpuHandoffPresenter &&
-           native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
+    const bool offered = gpuHandoffPresenter &&
+                         native_gop_gpu_offer(gpuHandoffPresenter, display, memory, stride, width, height, format);
+    if (offered) {
+        orin_fb_gpu_verify_capture(memory, stride, width, height, format);
+    }
+    return offered;
 }
 
 void native_legacy_gpu_fallback_observed(int status) {
