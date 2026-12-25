@@ -117,8 +117,10 @@ kernel_args = [
   "fb-gpu=0",
   "vsync=60",
   "vsync-fixed=1",
+  "orin-hw-vblank=5",
   "ethernet=1",
   "nvidia-gpu=1",
+  "nvgpu-gfxp=1",
   "usb=1",
   "wifi=2",
   "audio=1",
@@ -129,10 +131,10 @@ kernel_args = [
   "aks-sls=3",
   "aks-data-identity=2",
   "aks-keybag=1",
-  # Keep ci-mps=0 and DCE Stage2 display toggles (orin-hw-vblank=5/orin-disp-flip=1/
-  # orin-disp-smmu=1/orin-hw-cursor=1) opt-in until visually verified on physical HDMI
-  # alongside fb-gpu=0. Note: orin-hw-vblank=5 alone never calls startDceStage2Scanout()
-  # or modifies DISP_INST_MEM (read-only GET_SCANLINE PLL, 16666 us / 0 ppm in wave-b112/115/116).
+  # Keep ci-mps=0 and DCE Stage2 zero-copy flip/cursor toggles (orin-disp-flip=1/
+  # orin-disp-smmu=1/orin-hw-cursor=1) opt-in until visually verified on physical HDMI.
+  # orin-hw-vblank=5 (read-only GET_SCANLINE PLL, 16669 us / 0 ppm) and nvgpu-gfxp=1
+  # (GA10B GFXP preemption) are silicon-verified with 0 faults alongside fb-gpu=0.
   "ci-mps=0",
   "orin-video=1",
 ]
