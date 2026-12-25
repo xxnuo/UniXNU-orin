@@ -138,6 +138,8 @@ kernel_args = [
   # Keep ci-mps=0 and orin-hw-cursor=1 opt-in.
   "ci-mps=0",
   "orin-video=1",
+  "orin-video-smmu-stage1=1",
+  "vt-paravirt=1",
 ]
 
 # Signed-text fixups (26C5035r, matched against UniXNU-sheng/board.toml):
