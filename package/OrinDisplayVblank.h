@@ -1151,11 +1151,35 @@ static bool stage2BackendCanScanout(void *ctx, const native_dpu::LayerDesc *laye
     auto *st = static_cast<OrinDisplayState *>(ctx);
     if (!st || !st->stage2FlipActive || !layers || layerCount != 1U) return false;
     const auto &l = layers[0];
-    if (!l.active || l.ubwc.active || l.format != native_dpu::kFmtBgra8) return false;
-    if ((l.stride & 63U) != 0U || l.stride == 0U || (l.stride >> 6) > 0x1FFFU) return false;
     uint32_t slot = 0U;
-    if (!stage2SlotFromIova(l.iova, &slot)) return false;
-    return st->scanoutSlots[slot].valid;
+    const bool fmtOk = (l.active && !l.ubwc.active && l.format == native_dpu::kFmtBgra8);
+    const bool strideOk = ((l.stride & 63U) == 0U && l.stride != 0U && (l.stride >> 6) <= 0x1FFFU);
+    const bool iovaOk = stage2SlotFromIova(l.iova, &slot);
+    const bool validOk = iovaOk && st->scanoutSlots[slot].valid;
+    if (!fmtOk || !strideOk || !validOk) {
+        static uint32_t rejectLog = 0U;
+        if (rejectLog++ < 4U) {
+            IOLog("orin-disp: Stage2 canScanout reject #%u act=%u ubwc=%u fmt=0x%08x stride=%u iova=0x%08x slot=%u valid=%u\n",
+                  rejectLog, l.active ? 1U : 0U, l.ubwc.active ? 1U : 0U,
+                  l.format, l.stride, l.iova, slot, validOk ? 1U : 0U);
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool stage2BackendQuerySurfaceFences(void *ctx, const native_dpu::SurfaceKey * /*keys*/,
+                                            uint32_t /*count*/, uint32_t *issued,
+                                            uint32_t *retired, uint32_t *status) {
+    auto *st = static_cast<OrinDisplayState *>(ctx);
+    if (!st || !st->stage2FlipActive) return false;
+    // NativeNvidiaMetal drains WindowServer submits before swap handoff and NVC67E latches
+    // on the next hardware VSync; report ready so NativeLegacyDisplay never stalls on the
+    // no-op native_adreno_surface_fence stub.
+    if (issued) *issued = 1U;
+    if (retired) *retired = 1U;
+    if (status) *status = native_dpu::kFenceReadyGlobal;
+    return true;
 }
 
 static bool stage2BackendPresent(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
@@ -1571,6 +1595,7 @@ static bool startDceStage2Scanout(OrinDisplayState &st, uint32_t activeHead) {
         st.backendOps.canScanout   = stage2BackendCanScanout;
         st.backendOps.present      = stage2BackendPresent;
         st.backendOps.pollLatched  = stage2BackendPollLatched;
+        st.backendOps.querySurfaceFences = stage2BackendQuerySurfaceFences;
         stage2AssignMoveCursor(&st.backendOps, st.stage2CursorReady ? stage2MoveCursor : nullptr, 0);
         const int rc = native_dpu_register_backend(&st.backendOps);
         IOLog("orin-disp: Stage2 native_dpu_register_backend rc=%d caps=0x%llx smmu=%u curs=%u\n",
