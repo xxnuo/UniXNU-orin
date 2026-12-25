@@ -948,29 +948,51 @@ static bool initStage2SmmuIso(OrinDisplayState &st) {
     }
     const uint32_t smrgCap = (numSmrg > 128U) ? 128U : numSmrg;
     uint32_t freeSlot = 0xFFFFFFFFU;
+    uint64_t cbUsedLo = 0ULL;
+    uint64_t cbUsedHi = 0ULL;
     for (uint32_t i = 0U; i < smrgCap; ++i) {
         const uint32_t smr = mmioRead32(&st.smmuIsoMmio, kSmmuSmrBase + i * 4U);
         const uint32_t s2cr = mmioRead32(&st.smmuIsoMmio, kSmmuS2crBase + i * 4U);
         const bool used = exids ? ((s2cr & kSmmuS2crExidValid) != 0U) : ((smr & kSmmuSmrValid) != 0U);
-        if (!used) { freeSlot = i; break; }
+        if (!used) {
+            if (freeSlot == 0xFFFFFFFFU) freeSlot = i;
+            continue;
+        }
+        const uint32_t s2Type = (s2cr >> kSmmuS2crTypeShift) & 0x3U;
+        if (s2Type == kSmmuS2crTypeTrans) {
+            const uint32_t refCb = s2cr & kSmmuS2crCbIdxMask;
+            if (refCb < 64U) cbUsedLo |= (1ULL << refCb);
+            else if (refCb < 128U) cbUsedHi |= (1ULL << (refCb - 64U));
+        }
     }
     uint32_t freeCb = 0xFFFFFFFFU;
     uint32_t cbOff = 0U;
+    uint32_t diagLastOff = 0U;
+    uint32_t diagLastSctlr = 0U;
+    uint32_t diagLastCbar = 0U;
     for (int32_t b = static_cast<int32_t>(numCb) - 1; b >= static_cast<int32_t>(numS2cb); --b) {
-        const uint32_t off = smmuCbOffset(idr1, static_cast<uint32_t>(b));
-        if (off + 0x7F8U > st.smmuIsoMmio.bytes || pageSz + 0x804U + static_cast<uint32_t>(b) * 4U > st.smmuIsoMmio.bytes) {
+        const uint32_t ub = static_cast<uint32_t>(b);
+        const bool cbInUse = (ub < 64U) ? ((cbUsedLo & (1ULL << ub)) != 0ULL)
+                                        : ((ub < 128U) && ((cbUsedHi & (1ULL << (ub - 64U))) != 0ULL));
+        if (cbInUse) continue;
+        const uint32_t off = smmuCbOffset(idr1, ub);
+        diagLastOff = off;
+        if (off + 0x7F8U > st.smmuIsoMmio.bytes || pageSz + 0x804U + ub * 4U > st.smmuIsoMmio.bytes) {
             continue;
         }
         const uint32_t sctlr = mmioRead32(&st.smmuIsoMmio, off + kSmmuCbSctlr);
-        const uint32_t cbar = mmioRead32(&st.smmuIsoMmio, pageSz + static_cast<uint32_t>(b) * 4U);
-        if ((sctlr & 1U) == 0U && cbar == 0U) {
-            freeCb = static_cast<uint32_t>(b);
+        const uint32_t cbar = mmioRead32(&st.smmuIsoMmio, pageSz + ub * 4U);
+        diagLastSctlr = sctlr;
+        diagLastCbar = cbar;
+        if ((sctlr & 1U) == 0U) {
+            freeCb = ub;
             cbOff = off;
             break;
         }
     }
     if (freeSlot == 0xFFFFFFFFU || freeCb == 0xFFFFFFFFU) {
-        IOLog("orin-disp: Stage2 smmu_iso no free slot=%u cb=%u\n", freeSlot, freeCb);
+        IOLog("orin-disp: Stage2 smmu_iso no free slot=%u cb=%u idr0=0x%08x idr1=0x%08x pg=0x%x numCb=%u s2=%u lastOff=0x%x sctlr=0x%x cbar=0x%x\n",
+              freeSlot, freeCb, idr0, idr1, pageSz, numCb, numS2cb, diagLastOff, diagLastSctlr, diagLastCbar);
         st.smmuIsoMmio.unmap();
         return false;
     }
