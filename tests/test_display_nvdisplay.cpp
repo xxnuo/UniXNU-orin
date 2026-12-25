@@ -600,6 +600,42 @@ void testStage2InstMemAndNvc67ePushbuffer() {
     }
     assert(sawWrap);
     assert(pb.putBytes == 64U);
+
+    // Fast flip with NVC67E hardware LOADV completion notifier (10 methods = 80 B).
+    pb.init(pbBuf, sizeof(pbBuf));
+    const uint32_t hNotif = 0xD000B002U;
+    assert(pb.encodeFlip(hBoot, 8192U, true, kNvc67eFmtA8R8G8B8, true, &wrapped, hNotif, 12U));
+    assert(!wrapped && pb.putBytes == 80U);
+    assert(pbBuf[14] == ((1U << 18) | kNvc67eSetCtxDmaNotif));
+    assert(pbBuf[15] == hNotif);
+    assert(pbBuf[16] == ((1U << 18) | kNvc67eSetNotifControl));
+    assert(pbBuf[17] == (12U << kNvDispNotifCtrlOffShift));
+    assert(pbBuf[18] == ((1U << 18) | kNvc67eUpdate));
+    assert(pbBuf[19] == 1U);
+
+    // 4. Verify WinLineVblankPll LOADV-phase-locked crossing across wrap boundaries.
+    WinLineVblankPll wpll;
+    wpll.reset(1125U, 44U, 60U);
+    assert(!wpll.observe(30U, 1000ULL));
+    assert(!wpll.observe(43U, 1200ULL));
+    assert(wpll.observe(44U, 1215ULL)); // crossed targetLine=44
+    assert(!wpll.observe(45U, 1230ULL));
+    assert(!wpll.observe(900U, 14000ULL));
+    assert(!wpll.observe(1124U, 17300ULL));
+    assert(!wpll.observe(20U, 17600ULL));
+    assert(wpll.observe(46U, 17882ULL)); // second frame ~16667 us later
+    assert(wpll.vblankCount == 2ULL);
+    assert(wpll.measuredPeriodUs >= 16600U && wpll.measuredPeriodUs <= 16700U);
+
+    // Trigger near line 0 wrap boundary (e.g. targetLine = 3).
+    wpll.reset(1125U, 3U, 60U);
+    assert(!wpll.observe(1100U, 1000ULL));
+    assert(!wpll.observe(2U, 1400ULL));
+    assert(wpll.observe(4U, 1430ULL));
+    assert(!wpll.observe(500U, 8800ULL));
+    assert(!wpll.observe(1120U, 17900ULL));
+    assert(wpll.observe(3U, 18097ULL));
+    assert(wpll.vblankCount == 2ULL);
 }
 
 } // namespace

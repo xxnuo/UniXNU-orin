@@ -149,17 +149,28 @@ static constexpr uint32_t kCursUpdateReleaseElv   = 1U << 0;
 // ARM SMMU-500 Global Register Offsets (for smmu_iso@10000000 & smmu_niso0@12000000)
 // ---------------------------------------------------------------------------
 static constexpr uint32_t kSmmuScr0               = 0x0000U;
+static constexpr uint32_t kSmmuSacr               = 0x0010U;
 static constexpr uint32_t kSmmuIdr0               = 0x0020U;
 static constexpr uint32_t kSmmuIdr1               = 0x0024U;
 static constexpr uint32_t kSmmuIdr2               = 0x0028U;
 static constexpr uint32_t kSmmuGfsr               = 0x0048U;
 static constexpr uint32_t kSmmuGfsynr0            = 0x0050U;
+static constexpr uint32_t kSmmuGfsynr1            = 0x0054U;
+static constexpr uint32_t kSmmuTlbiallnsnh        = 0x0060U;
+static constexpr uint32_t kSmmuTlbgsync           = 0x0070U;
+static constexpr uint32_t kSmmuTlbgstatus         = 0x0074U;
 static constexpr uint32_t kSmmuSmrBase            = 0x0800U;
 static constexpr uint32_t kSmmuS2crBase           = 0x0C00U;
+
+static constexpr uint64_t kMcSidBase              = 0x02C00000ULL;
+static constexpr uint32_t kMcSidNvdisplayrOff     = 0x490U;
+static constexpr uint32_t kMcSidNvdisplayr1Off    = 0x508U;
 
 static constexpr uint32_t kSmmuScr0ClientPd       = 1U << 0;
 static constexpr uint32_t kSmmuScr0ExidEnable     = 1U << 3;
 static constexpr uint32_t kSmmuScr0Usfcfg         = 1U << 10; // 0 = bypass unmatched streams
+// Exact L4T Tegra234 smmu_iso sCR0 (0x00201C06: SMCFCFG|PTM|VMIDPNE|USFCFG|GFIE|GFRE) minus USFCFG.
+static constexpr uint32_t kSmmuScr0L4tNoUsf       = 0x00201806U;
 static constexpr uint32_t kSmmuIdr0Exids          = 1U << 8;
 static constexpr uint32_t kSmmuIdr0S1ts           = 1U << 30;
 static constexpr uint32_t kSmmuIdr0NumSmrgMask    = 0xFFU;
@@ -181,6 +192,7 @@ static constexpr uint32_t kSmmuS2crTypeFault      = 2U;
 // SMMU-500 GR1 / Context Bank offsets (verified against ArmSmmu4KProgram.c / ArmSmmu4KContext.c)
 static constexpr uint32_t kSmmuGr1Cba2rOff        = 0x0800U;
 static constexpr uint32_t kSmmuCbSctlr            = 0x000U;
+static constexpr uint32_t kSmmuCbActlr            = 0x004U;
 static constexpr uint32_t kSmmuCbTcr2             = 0x010U;
 static constexpr uint32_t kSmmuCbTtbr0            = 0x020U;
 static constexpr uint32_t kSmmuCbTtbr1            = 0x028U;
@@ -196,12 +208,17 @@ static constexpr uint32_t kSmmuCbTlbstatus        = 0x7F4U;
 static constexpr uint32_t kSmmuCbFsrFaultMask     = 0xC00001FEU;
 static constexpr uint32_t kSmmuCbarS1S2Bypass     = 0x1F300U; // Stage-1 translation, Stage-2 bypass
 static constexpr uint32_t kSmmuCba2rVa64          = 0x1U;
-static constexpr uint32_t kSmmuCbSctlrEnable      = 0x1167U; // M=1, CFE/CFIE, ASIDPNE, continue-after-fault
-static constexpr uint32_t kSmmuCbMair0NcWb        = 0x0000FF44U;
+static constexpr uint32_t kSmmuCbSctlrEnable      = 0x00000167U; // L4T 0x67 (M|TRE|AFE|CFRE|CFIE) + HUPCF
+static constexpr uint32_t kSmmuCbActlrL4t         = 0x00000001U; // CPRE=1 (matches L4T CB[2] ACTLR=0x1)
+static constexpr uint32_t kSmmuCbMair0NcWb        = 0xF404FF44U; // Matches L4T CB[2] MAIR0 (Attr0=0x44 NC, Attr1=0xFF WB)
 // 39-bit VA (T0SZ=25, 3-level 4K), TG0=4K, TG1=4K, EPD1=1, non-coherent walk (0x2000).
 static constexpr uint32_t kSmmuCbTcr39Bit4k       = (2U << 30) | (1U << 23) | 0x2000U | (64U - 39U);
-// PASize=2 (40-bit OAS), AS=1 (16-bit ASID), SEP=7.
-static constexpr uint32_t kSmmuCbTcr2Oa40         = (7U << 15) | (1U << 4) | 2U;
+// 48-bit VA (T0SZ=16, 4-level 4K), EPD1=1, SH0=2 (exact L4T CB[2] TCR=0x00802010).
+static constexpr uint32_t kSmmuCbTcr48Bit4k       = 0x00802010U;
+// PASize=5 (48-bit OAS), AS=1 (16-bit ASID), TBI0/1=1, SEP=7 (exact L4T CB[2] TCR2=0x00038075).
+static constexpr uint32_t kSmmuCbTcr2Oa40         = 0x00038075U;
+// Tegra234 SMMU-500 stream IDs carry upper bits [14:7]; L4T programs SMR.MASK=0x7F80 (smr=0xFF800001 for SID 0x1).
+static constexpr uint32_t kSmmuSmrTegra234Mask    = (0x7F80U << 16);
 
 // ---------------------------------------------------------------------------
 // Generic MMIO Callback Table (enables deterministic Linux host unit tests)
@@ -575,17 +592,19 @@ static inline SmmuSidReport inspectSmmu500Sid(const MmioOps &io, uint16_t stream
 }
 
 // ARMv8-A Stage-1 4 KiB granule leaf PTE for non-coherent NVDisplay ISO DMA.
-// AttrIndx=0 (Normal-NC in MAIR0=0x44), AP[2:1]=10 (EL1 RO), SH=00 (Non-shareable), AF=1, type=Page(3).
+// AttrIndx=0 (Normal-NC in MAIR0=0x44), AP[2:1]=11 (EL1+EL0 RO, matching Linux
+// io-pgtable-arm ARM_LPAE_PTE_AP_UNPRIV|ARM_LPAE_PTE_AP_RDONLY for unprivileged DMA),
+// SH=00 (Non-shareable), AF=1, type=Block(1)/Page(3).
 static constexpr uint64_t kSmmuIsoPteTable = 3ULL; // Valid L1/L2 Table Descriptor
 static constexpr uint64_t kSmmuIsoBlockRoNc =
     (1ULL << 10) | // AF
-    (2ULL << 6)  | // AP[2:1] = Read-Only
+    (3ULL << 6)  | // AP[2:1] = EL1+EL0 Read-Only
     (0ULL << 2)  | // AttrIndx = 0 (Normal-NC)
     1ULL;          // Valid L2 2 MiB Block Descriptor
 
 static constexpr uint64_t kSmmuIsoPtePageRoNc =
     (1ULL << 10) | // AF
-    (2ULL << 6)  | // AP[2:1] = Read-Only
+    (3ULL << 6)  | // AP[2:1] = EL1+EL0 Read-Only
     (0ULL << 2)  | // AttrIndx = 0 (Normal-NC)
     3ULL;          // Valid L3 Page Descriptor
 

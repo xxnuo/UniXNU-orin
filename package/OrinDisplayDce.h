@@ -775,6 +775,15 @@ static constexpr uint32_t kNvc67eFmtA8R8G8B8       = 0x00CFU;
 static constexpr uint32_t kNvc67eFmtRf16Gf16Bf16Af16 = 0x00CAU;
 static constexpr uint32_t kUdispDmaJumpZero        = 0x20000000U;
 
+// NV_DISP_NOTIFIER__0 (4-word / 16-byte NVC67E hardware LOADV completion notifier, clc67d.h)
+static constexpr uint32_t kNvDispNotifStatusShift    = 30U;
+static constexpr uint32_t kNvDispNotifStatusMask     = 0x3U;
+static constexpr uint32_t kNvDispNotifStatusNotBegun = 0U;
+static constexpr uint32_t kNvDispNotifStatusBegun    = 1U;
+static constexpr uint32_t kNvDispNotifStatusFinished = 2U;
+static constexpr uint32_t kNvDispNotifCtrlModeWrite  = 0U;
+static constexpr uint32_t kNvDispNotifCtrlOffShift   = 4U;
+
 struct Nvc67eWinTemplate {
     uint32_t size       = (1080U << 16) | 1920U;
     uint32_t storage    = 0U;
@@ -832,16 +841,22 @@ struct Nvc67ePushbuffer {
     // SET_SIZE / SET_SIZE_IN / SET_SIZE_OUT are 0).
     bool encodeFullFlip(uint32_t hCtxDma, uint32_t strideBytes, bool nonTearing,
                         const Nvc67eWinTemplate &tpl, bool releaseElv = true,
-                        bool *wrapped = nullptr) {
+                        bool *wrapped = nullptr,
+                        uint32_t hNotifCtx = 0U, uint32_t notifOffset16B = 0U,
+                        uint32_t minPresentInterval = 1U) {
         if ((strideBytes & 63U) != 0U || strideBytes == 0U || (strideBytes >> 6) > 0x1FFFU) {
             return false;
         }
         if (!ensureSpace(54U, wrapped)) return false;
-        const uint32_t presentCtrl = (nonTearing ? 1U : 0U) | ((nonTearing ? 0U : 1U) << 4);
+        const uint32_t mpi = nonTearing ? (minPresentInterval & 0xFU) : 0U;
+        const uint32_t presentCtrl = mpi | ((nonTearing ? 0U : 1U) << 4);
+        const uint32_t notifCtrl = hNotifCtx
+            ? (((notifOffset16B & 0xFFU) << kNvDispNotifCtrlOffShift) | kNvDispNotifCtrlModeWrite)
+            : 0U;
         push1(kNvc67eSetCtxDmaSem, 0U);
         push1(kNvc67eSetSemControl, 0U);
-        push1(kNvc67eSetCtxDmaNotif, 0U);
-        push1(kNvc67eSetNotifControl, 0U);
+        push1(kNvc67eSetCtxDmaNotif, hNotifCtx);
+        push1(kNvc67eSetNotifControl, notifCtrl);
         push1(kNvc67eSetCtxDmaAcqSem, 0U);
         push1(kNvc67eSetAcqSemControl, 0U);
         push1(kNvc67eSetCtxDmaIlut, 0U);
@@ -868,15 +883,19 @@ struct Nvc67ePushbuffer {
         return true;
     }
 
-    // Fast flip after ASSY geometry is already seeded (8 methods = 16 dwords = 64 B).
+    // Fast flip after ASSY geometry is already seeded (8 methods = 64 B, or 10 methods = 80 B with notifier).
     bool encodeFlip(uint32_t hCtxDma, uint32_t strideBytes, bool nonTearing,
                     uint32_t format = kNvc67eFmtA8R8G8B8, bool releaseElv = true,
-                    bool *wrapped = nullptr) {
+                    bool *wrapped = nullptr,
+                    uint32_t hNotifCtx = 0U, uint32_t notifOffset16B = 0U,
+                    uint32_t minPresentInterval = 1U) {
         if ((strideBytes & 63U) != 0U || strideBytes == 0U || (strideBytes >> 6) > 0x1FFFU) {
             return false;
         }
-        if (!ensureSpace(16U, wrapped)) return false;
-        const uint32_t presentCtrl = (nonTearing ? 1U : 0U) | ((nonTearing ? 0U : 1U) << 4);
+        const uint32_t dwords = hNotifCtx ? 20U : 16U;
+        if (!ensureSpace(dwords, wrapped)) return false;
+        const uint32_t mpi = nonTearing ? (minPresentInterval & 0xFU) : 0U;
+        const uint32_t presentCtrl = mpi | ((nonTearing ? 0U : 1U) << 4);
         push1(kNvc67eSetPresentControl, presentCtrl);
         push1(kNvc67eSetParams, format & 0xFFU);
         push1(kNvc67eSetPlanarStorage0, (strideBytes >> 6) & 0x1FFFU);
@@ -884,6 +903,12 @@ struct Nvc67ePushbuffer {
         push1(kNvc67eSetOffset0, 0U);
         push1(kNvc67eSetInterlockFlags, 0U);
         push1(kNvc67eSetWinInterlock, 0U);
+        if (hNotifCtx) {
+            const uint32_t notifCtrl = ((notifOffset16B & 0xFFU) << kNvDispNotifCtrlOffShift) |
+                                       kNvDispNotifCtrlModeWrite;
+            push1(kNvc67eSetCtxDmaNotif, hNotifCtx);
+            push1(kNvc67eSetNotifControl, notifCtrl);
+        }
         push1(kNvc67eUpdate, releaseElv ? 1U : 0U);
         return true;
     }
@@ -1056,6 +1081,77 @@ struct DceScanlineVblankPll {
         const uint32_t denom = (vtotal > 0U) ? vtotal : (vactive + 45U);
         const uint32_t usLeft = static_cast<uint32_t>((static_cast<uint64_t>(linesLeft) * period) / denom);
         return usLeft;
+    }
+};
+
+// Direct MMIO NVC67E_GET_LINE (udispWinAssy(0)+0x208) LOADV-phase-locked VBlank PLL.
+// Fires once per frame right after hardware LOADV (targetLine = (loadvLine + 3) % vtotal)
+// so hwVblankTick() -> latchTick() retires the previous frame BEFORE vsync_notify() wakes
+// WindowServer, with zero DCE R5 HSP RPC overhead and sub-30us precision.
+struct WinLineVblankPll {
+    uint32_t vtotal = 1125U;
+    uint32_t targetLine = 44U;
+    uint32_t nominalPeriodUs = 16667U;
+    uint32_t measuredPeriodUs = 16667U;
+    uint32_t lastDist = 0U;
+    uint64_t lastVblankUs = 0ULL;
+    uint64_t vblankCount = 0ULL;
+    bool initialized = false;
+
+    void reset(uint32_t totalLines, uint32_t trigLine, uint32_t hz) {
+        vtotal = (totalLines >= 260U && totalLines <= 9000U) ? totalLines : 1125U;
+        targetLine = trigLine % vtotal;
+        const uint32_t safeHz = (hz >= 24U && hz <= 240U) ? hz : 60U;
+        nominalPeriodUs = 1000000U / safeHz;
+        measuredPeriodUs = nominalPeriodUs;
+        lastDist = 0U;
+        lastVblankUs = 0ULL;
+        vblankCount = 0ULL;
+        initialized = false;
+    }
+
+    uint32_t distPastTarget(uint32_t curLine) const {
+        const uint32_t line = curLine % vtotal;
+        return (line >= targetLine) ? (line - targetLine) : (vtotal - targetLine + line);
+    }
+
+    bool observe(uint32_t curLine, uint64_t nowUs) {
+        if (curLine == 0xFFFFFFFFU || curLine >= 16384U) return false;
+        if (curLine >= vtotal && curLine <= vtotal + 512U) {
+            vtotal = curLine + 1U;
+            targetLine %= vtotal;
+        }
+        const uint32_t dist = distPastTarget(curLine);
+        if (!initialized) {
+            initialized = true;
+            lastDist = dist;
+            return false;
+        }
+        const bool crossed = (lastDist > (vtotal / 2U)) && (dist <= (vtotal / 2U));
+        lastDist = dist;
+        if (crossed) {
+            if (lastVblankUs != 0ULL && nowUs > lastVblankUs) {
+                const uint64_t delta = nowUs - lastVblankUs;
+                if (delta >= (nominalPeriodUs * 3ULL) / 4ULL &&
+                    delta <= (nominalPeriodUs * 5ULL) / 4ULL) {
+                    measuredPeriodUs = static_cast<uint32_t>((measuredPeriodUs * 7ULL + delta) / 8ULL);
+                }
+            }
+            lastVblankUs = nowUs;
+            ++vblankCount;
+            return true;
+        }
+        return false;
+    }
+
+    uint32_t nextWaitUs(uint32_t curLine, bool justFired) const {
+        const uint32_t period = measuredPeriodUs ? measuredPeriodUs : nominalPeriodUs;
+        if (justFired) {
+            return (period * 86U) / 100U;
+        }
+        const uint32_t dist = distPastTarget(curLine);
+        const uint32_t linesLeft = (dist == 0U) ? vtotal : (vtotal - dist);
+        return static_cast<uint32_t>((static_cast<uint64_t>(linesLeft) * period) / vtotal);
     }
 };
 

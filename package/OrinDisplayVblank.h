@@ -184,6 +184,21 @@ struct OrinDisplayState {
     uint8_t dceEvtBuf[512] = {};
     uint8_t dceRpcBuf[4096] = {};
     orin_dce::DceScanlineVblankPll dceVblankPll;
+    orin_dce::WinLineVblankPll winLineVblankPll;
+    uint32_t stage2LoadvLine = 16U;
+    uint32_t stage2VblankLine = 21U; // Right after LOADV (~line 16), inside VBP (lines 5..40)
+    uint32_t stage2VfpStartLine = 1121U; // From HEAD0 RASTER_BLANK_START_Y + 1
+    uint32_t stage2ActiveStartLine = 41U; // From HEAD0 RASTER_BLANK_END_Y + 1
+    uint32_t stage2ElvSafeLine = 540U;    // Safe pre-ELV cutoff (UEFI ELV is ~line 590)
+    bool stage2LoadvLineMeasured = false;
+    bool stage2VblankImmReady = false;    // Proven at boot: BEGIN_MODE_IMMEDIATE completes <500us in VBlank
+    volatile uint32_t pendingImmFlip = 0U;
+    uint32_t pendingImmCtx = 0U;
+    uint32_t pendingImmStride = 0U;
+    uint32_t pendingImmFormat = orin_dce::kNvc67eFmtA8R8G8B8;
+    uint64_t pendingImmSubmitUs = 0ULL;
+    uint32_t pendingImmSubmitLine = 0U;
+    uint64_t stage2ImmFlips = 0ULL;
     bool dceVblankActive = false;
     bool dceWorkerStarted = false;
     bool dceAlwaysTrack = false;
@@ -200,14 +215,20 @@ struct OrinDisplayState {
     uint32_t smmuOrigScr0 = 0U;
     uint32_t smmuOrigSmr = 0U;
     uint32_t smmuOrigS2cr = 0U;
+    bool mcSidProgrammed = false;
+    uint32_t mcSidOrigR0 = 0x7FU;
+    uint32_t mcSidOrigR1 = 0x7FU;
+    IOBufferMemoryDescriptor *smmuL0Desc = nullptr;
     IOBufferMemoryDescriptor *smmuL1Desc = nullptr;
     IOBufferMemoryDescriptor *smmuL2SlotsDesc = nullptr;
     IOBufferMemoryDescriptor *smmuL2BootDesc = nullptr;
     IOBufferMemoryDescriptor *smmuL3Desc = nullptr;
+    uint64_t *smmuL0Virt = nullptr;
     uint64_t *smmuL1Virt = nullptr;
     uint64_t *smmuL2SlotsVirt = nullptr;
     uint64_t *smmuL2BootVirt = nullptr;
     uint64_t *smmuL3Virt = nullptr;
+    uint64_t smmuL0Phys = 0ULL;
     uint64_t smmuL1Phys = 0ULL;
     uint64_t smmuL2SlotsPhys = 0ULL;
     uint64_t smmuL2BootPhys = 0ULL;
@@ -221,6 +242,14 @@ struct OrinDisplayState {
     IOBufferMemoryDescriptor *win0PbDesc = nullptr;
     uint8_t *win0PbVirt = nullptr;
     uint64_t win0PbPhys = 0ULL;
+    IOBufferMemoryDescriptor *win0NotifDesc = nullptr;
+    uint8_t *win0NotifVirt = nullptr;
+    uint64_t win0NotifPhys = 0ULL;
+    uint32_t win0NotifSeq = 0U;
+    uint32_t win0Mpi = 1U;
+    uint32_t lastPresentedNotifSlot = 0U;
+    bool win0NotifReady = false;
+    bool win0NotifActive = false;
     IOBufferMemoryDescriptor *corePbDesc = nullptr;
     uint8_t *corePbVirt = nullptr;
     uint64_t corePbPhys = 0ULL;
@@ -232,8 +261,25 @@ struct OrinDisplayState {
     uint32_t dceRmWin0 = 0xC100C67EU;
     uint32_t dceRmCurs0 = 0xC100C67AU;
     uint32_t lastPresentedCtx = 0U;
+    uint32_t lastPresentedPrevCtx = 0U;
     uint32_t lastPresentedPut = 0U;
     uint64_t lastPresentedAtUs = 0ULL;
+    uint64_t lastPresentedVblank = 0ULL;
+    bool lastPresentedArmed = false;
+    uint64_t lastPresentedArmedVb = 0ULL;
+    volatile uint32_t lastPresentedLatched = 1U;
+    uint32_t lastPresentedSubmitLine = 0U;
+    uint32_t lastPresentedLatchLine = 0U;
+    uint64_t latchTotalUs = 0ULL;
+    uint64_t latchSamples = 0ULL;
+    uint64_t latchMinUs = UINT64_MAX;
+    uint64_t latchMaxUs = 0ULL;
+    uint64_t latchLateCount = 0ULL;
+    uint64_t prevFlipSubmitUs = 0ULL;
+    uint64_t activeFlipDtSumUs = 0ULL;
+    uint64_t activeFlipSamples = 0ULL;
+    uint64_t flushTotalUs = 0ULL;
+    uint64_t flushSamples = 0ULL;
     bool stage2Win0Ready = false;
     bool stage2FlipActive = false;
     bool stage2CursorReady = false;
@@ -725,18 +771,47 @@ static bool dceReadScanline(OrinDisplayState &st, uint32_t head, uint32_t *outLi
     return true;
 }
 
-// Background DCE R5 Hardware Scanline-Locked VBlank worker (mode=5).
-// Uses ~2-3 DCE INTID 409 GET_SCANLINE RPCs per frame to lock GopFramebuffer /
-// WindowServer to the exact physical panel VPLL0 raster clock (0 ppm drift).
+static bool stage2SubmitWin0Flip(OrinDisplayState &st, uint32_t hCtxDma, uint32_t strideBytes,
+                                 bool nonTearing, uint32_t format = orin_dce::kNvc67eFmtA8R8G8B8);
+
+// Background Hardware Scanline-Locked VBlank worker (mode=5).
+// When Stage2 NVC67E win0 is active and NVC67E_GET_LINE is live, locks directly to
+// hardware LOADV via 50ns MMIO reads (0 DCE HSP RPCs, fires ~45us AFTER LOADV so
+// hwVblankTick() -> latchTick() retires the previous buffer BEFORE vsync_notify()
+// wakes WindowServer). Otherwise uses DCE R5 GET_SCANLINE RPCs (~2-3 RPCs/frame).
 static void orinDispDceVblankThread(void *arg, wait_result_t) {
     auto *st = static_cast<OrinDisplayState *>(arg);
     if (!st || !st->dceVblankActive) return;
 
     const uint32_t head = st->dceActiveHead;
-    st->dceVblankPll.reset(st->height, st->hz);
-    uint32_t line = 0U;
-    if (dceReadScanline(*st, head, &line)) {
-        st->dceVblankPll.observe(line, nowUs());
+    bool useWinLine = false;
+    if (st->stage2Win0Ready && st->dispMmio.base) {
+        const uint32_t l0 = mmioRead32(&st->dispMmio, udispWinAssy(0U) + orin_dce::kNvc67eGetLine) & 0xFFFFU;
+        IODelay(250U);
+        const uint32_t l1 = mmioRead32(&st->dispMmio, udispWinAssy(0U) + orin_dce::kNvc67eGetLine) & 0xFFFFU;
+        if (l0 != l1 && l0 < 16384U && l1 < 16384U) {
+            useWinLine = true;
+            const uint32_t vtot = st->dceVblankPll.vtotal ? st->dceVblankPll.vtotal : (st->height + 45U);
+            unsigned vbLineArg = 0U;
+            PE_parse_boot_argn("orin-disp-vblank-line", &vbLineArg, sizeof(vbLineArg));
+            const uint32_t trigLine = (vbLineArg == 0U)
+                ? ((st->stage2ActiveStartLine > 15U) ? (st->stage2ActiveStartLine - 15U) : ((st->stage2LoadvLine + 3U) % vtot))
+                : (vbLineArg % vtot);
+            st->stage2VblankLine = trigLine;
+            st->winLineVblankPll.reset(vtot, trigLine, st->hz);
+            st->winLineVblankPll.observe(l1, nowUs());
+            IOLog("orin-disp: VBlank switched to direct NVC67E_GET_LINE MMIO (loadvLine=%u trigLine=%u vfp=%u actStart=%u vblankImm=%u vtotal=%u)\n",
+                  st->stage2LoadvLine, trigLine, st->stage2VfpStartLine, st->stage2ActiveStartLine,
+                  st->stage2VblankImmReady ? 1U : 0U, vtot);
+        }
+    }
+
+    if (!useWinLine) {
+        st->dceVblankPll.reset(st->height, st->hz);
+        uint32_t line = 0U;
+        if (dceReadScanline(*st, head, &line)) {
+            st->dceVblankPll.observe(line, nowUs());
+        }
     }
 
     uint32_t rpcErrors = 0U;
@@ -756,20 +831,80 @@ static void orinDispDceVblankThread(void *arg, wait_result_t) {
             IOSleep(8);
             continue;
         }
+
         uint32_t curLine = 0xFFFFFFFFU;
-        if (!dceReadScanline(*st, head, &curLine)) {
-            if (++rpcErrors <= 3U) {
-                IOLog("orin-disp: DCE GET_SCANLINE error #%u on head=%u\n", rpcErrors, head);
+        if (useWinLine) {
+            curLine = mmioRead32(&st->dispMmio, udispWinAssy(0U) + orin_dce::kNvc67eGetLine) & 0xFFFFU;
+            // If a post-ELV flip was deferred until VBlank, fire BEGIN_MODE_IMMEDIATE right inside
+            // vertical blanking (VFP/VSync/early VBP, strictly before active scanout starts).
+            if (st->stage2VblankImmReady &&
+                __atomic_load_n(&st->pendingImmFlip, __ATOMIC_ACQUIRE) != 0U) {
+                // Strictly inside dark vertical blanking (VFP/VSync/early VBP before LOADV),
+                // NEVER after active scanout begins at stage2ActiveStartLine.
+                const bool inSafeBlank = (curLine >= st->stage2VfpStartLine ||
+                                          curLine < st->stage2LoadvLine);
+                const bool overdue = (nowUs() >= st->pendingImmSubmitUs &&
+                                      (nowUs() - st->pendingImmSubmitUs) > 15000ULL);
+                if (inSafeBlank || overdue) {
+                    const uint32_t ctxH = st->pendingImmCtx;
+                    const uint32_t strd = st->pendingImmStride;
+                    const uint32_t fmt  = st->pendingImmFormat;
+                    const uint64_t origSubUs = st->pendingImmSubmitUs;
+                    const uint32_t origSubLine = st->pendingImmSubmitLine;
+                    __atomic_store_n(&st->pendingImmFlip, 0U, __ATOMIC_RELEASE);
+                    if (stage2SubmitWin0Flip(*st, ctxH, strd, !inSafeBlank /*IMMEDIATE only in dark VBlank*/, fmt)) {
+                        __atomic_store_n(&st->lastPresentedAtUs, origSubUs, __ATOMIC_RELEASE);
+                        st->lastPresentedSubmitLine = origSubLine;
+                        if (inSafeBlank) __atomic_fetch_add(&st->stage2ImmFlips, 1ULL, __ATOMIC_RELAXED);
+                    }
+                    curLine = mmioRead32(&st->dispMmio, udispWinAssy(0U) + orin_dce::kNvc67eGetLine) & 0xFFFFU;
+                }
             }
-            IOSleep(5);
-            continue;
+        } else {
+            if (!dceReadScanline(*st, head, &curLine)) {
+                if (++rpcErrors <= 3U) {
+                    IOLog("orin-disp: DCE GET_SCANLINE error #%u on head=%u\n", rpcErrors, head);
+                }
+                IOSleep(5);
+                continue;
+            }
+            rpcErrors = 0U;
         }
-        rpcErrors = 0U;
-        const uint64_t curAbs = mach_absolute_time();
+
         const uint64_t curUs = nowUs();
-        const bool fired = st->dceVblankPll.observe(curLine, curUs);
-        __atomic_store_n(&orin_disp_last_dpca, (static_cast<uint32_t>(st->dceVblankPll.vblankCount) << 16) | (curLine & 0xFFFFU), __ATOMIC_RELAXED);
+        const bool fired = useWinLine
+            ? st->winLineVblankPll.observe(curLine, curUs)
+            : st->dceVblankPll.observe(curLine, curUs);
+        const uint64_t vbCount = useWinLine ? st->winLineVblankPll.vblankCount : st->dceVblankPll.vblankCount;
+        __atomic_store_n(&orin_disp_last_dpca, (static_cast<uint32_t>(vbCount) << 16) | (curLine & 0xFFFFU), __ATOMIC_RELAXED);
+
         if (fired) {
+            // Only spin-wait for the LOADV notifier if trigLine is right next to loadvLine
+            // (when trigLine is post-ELV ~line 610, LOADV is ~8 ms ahead and latchTimer catches it).
+            const uint32_t vtotNow = st->winLineVblankPll.vtotal ? st->winLineVblankPll.vtotal : 1125U;
+            const uint32_t trigDistFromLoadv =
+                (st->stage2VblankLine + vtotNow - (st->stage2LoadvLine % vtotNow)) % vtotNow;
+            if (useWinLine && trigDistFromLoadv < 32U && st->win0NotifActive && st->win0NotifVirt &&
+                __atomic_load_n(&st->lastPresentedLatched, __ATOMIC_ACQUIRE) == 0U) {
+                const uint64_t subAt = __atomic_load_n(&st->lastPresentedAtUs, __ATOMIC_ACQUIRE);
+                if (subAt != 0ULL && curUs >= subAt && (curUs - subAt) >= 400ULL) {
+                    const uint64_t waitEnd = nowUs() + 500ULL;
+                    while (nowUs() < waitEnd &&
+                           __atomic_load_n(&st->lastPresentedLatched, __ATOMIC_ACQUIRE) == 0U) {
+                        const uint32_t slot = __atomic_load_n(&st->lastPresentedNotifSlot, __ATOMIC_ACQUIRE) & 0x3FU;
+                        uint8_t *slotPtr = st->win0NotifVirt + slot * 64U;
+                        dmaCleanInvPoC(slotPtr, 64U);
+                        const uint32_t w0 = *reinterpret_cast<const volatile uint32_t *>(slotPtr);
+                        const uint32_t status = (w0 >> orin_dce::kNvDispNotifStatusShift) &
+                                                orin_dce::kNvDispNotifStatusMask;
+                        if (status != orin_dce::kNvDispNotifStatusNotBegun) {
+                            break;
+                        }
+                        IODelay(20U);
+                    }
+                }
+            }
+            const uint64_t curAbs = mach_absolute_time();
             __atomic_store_n(&orin_disp_vblank_last_abs, curAbs, __ATOMIC_RELEASE);
             const uint64_t n = __atomic_fetch_add(&orin_disp_vblank_irqs, 1ULL, __ATOMIC_RELAXED) + 1ULL;
             uint64_t cbTotal = __atomic_load_n(&orin_disp_vblank_callbacks, __ATOMIC_RELAXED);
@@ -782,30 +917,40 @@ static void orinDispDceVblankThread(void *arg, wait_result_t) {
                 }
             }
             if (n == 1ULL || n == 60ULL || (n % 600ULL) == 0ULL) {
-                IOLog("orin-disp: DCE HW VBlank LOCKED #%llu head=%u line=%u period=%uus vtotal=%u armed=%u track=%u cb=%llu hspIrqs=%llu\n",
+                const uint32_t perUs = useWinLine ? st->winLineVblankPll.measuredPeriodUs : st->dceVblankPll.measuredPeriodUs;
+                const uint32_t vtot  = useWinLine ? st->winLineVblankPll.vtotal : st->dceVblankPll.vtotal;
+                IOLog("orin-disp: %s HW VBlank LOCKED #%llu head=%u line=%u period=%uus vtotal=%u armed=%u track=%u cb=%llu hspIrqs=%llu\n",
+                      useWinLine ? "WINLINE" : "DCE",
                       static_cast<unsigned long long>(n), head, curLine,
-                      st->dceVblankPll.measuredPeriodUs, st->dceVblankPll.vtotal,
+                      perUs, vtot,
                       isArmed ? 1U : 0U, st->dceAlwaysTrack ? 1U : 0U,
                       static_cast<unsigned long long>(cbTotal),
                       static_cast<unsigned long long>(__atomic_load_n(&st->dceHspIrqCount, __ATOMIC_RELAXED)));
             }
         }
 
-        const uint32_t waitUs = st->dceVblankPll.nextWaitUs(curLine, fired);
-        if (waitUs > 2200U) {
-            IOSleep((waitUs - 1400U) / 1000U);
-        } else if (waitUs > 500U) {
-            IODelay(waitUs > 900U ? 400U : (waitUs - 350U));
+        const uint32_t waitUs = useWinLine
+            ? st->winLineVblankPll.nextWaitUs(curLine, fired)
+            : st->dceVblankPll.nextWaitUs(curLine, fired);
+        const uint32_t sleepLead = (useWinLine && st->stage2VblankImmReady) ? 2400U : 1400U;
+        if (waitUs > sleepLead + 800U) {
+            IOSleep((waitUs - sleepLead) / 1000U);
+        } else if (waitUs > 700U) {
+            IODelay(waitUs > 1100U ? 300U : (waitUs - 500U));
+        } else if (useWinLine) {
+            IODelay(waitUs > 180U ? 60U : 25U);
         } else {
             IODelay(150U);
         }
     }
 }
 
-static constexpr uint32_t kStage2BootCtxHandle = 0xD000B000U;
-static constexpr uint32_t kStage2BootInstOff   = 0x2020U; // 0x2000 reserved as NULL (disp_inst_mem.c:130)
-static constexpr uint32_t kStage2SlotCtxBase   = 0xD0001000U;
-static constexpr uint32_t kStage2SlotInstBase  = 0x2060U;
+static constexpr uint32_t kStage2BootCtxHandle  = 0xD000B000U;
+static constexpr uint32_t kStage2BootInstOff    = 0x2020U; // 0x2000 reserved as NULL (disp_inst_mem.c:130)
+static constexpr uint32_t kStage2SlotCtxBase    = 0xD0001000U;
+static constexpr uint32_t kStage2SlotInstBase   = 0x2060U;
+static constexpr uint32_t kStage2NotifCtxHandle = 0xD000B002U;
+static constexpr uint32_t kStage2NotifInstOff   = 0x2100U;
 // Contract with UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h: kCapHwCursor = 1ULL << 13.
 static constexpr uint64_t kOrinCapHwCursor     = 1ULL << 13;
 
@@ -866,6 +1011,16 @@ static bool stage2SmmuTlbSync(OrinDisplayState &st) {
 }
 
 static void stage2SmmuRollback(OrinDisplayState &st, const char *reason) {
+    if (st.mcSidProgrammed) {
+        MmioRegion mcSidMmio = {};
+        if (mcSidMmio.mapRange(kMcSidBase, 0x1000ULL)) {
+            mmioWrite32(&mcSidMmio, kMcSidNvdisplayrOff, st.mcSidOrigR0);
+            mmioWrite32(&mcSidMmio, kMcSidNvdisplayr1Off, st.mcSidOrigR1);
+            mmioBarrier(nullptr);
+            mcSidMmio.unmap();
+        }
+        st.mcSidProgrammed = false;
+    }
     if (st.smmuIsoMmio.base && st.smmuSlot != 0xFFFFFFFFU) {
         mmioWrite32(&st.smmuIsoMmio, kSmmuScr0, st.smmuOrigScr0);
         mmioWrite32(&st.smmuIsoMmio, kSmmuSmrBase + st.smmuSlot * 4U, st.smmuOrigSmr);
@@ -906,6 +1061,24 @@ static bool allocSmmuTablePage(IOBufferMemoryDescriptor **outDesc, uint64_t **ou
     return true;
 }
 
+static bool stage2SmmuGlobalTlbSync(OrinDisplayState &st) {
+    if (!st.smmuIsoMmio.base) return false;
+    mmioBarrier(nullptr);
+    mmioWrite32(&st.smmuIsoMmio, kSmmuTlbiallnsnh, 0U);
+    mmioWrite32(&st.smmuIsoMmio, kSmmuTlbgsync, 0U);
+    mmioBarrier(nullptr);
+    for (uint32_t i = 0U; i < 4096U; ++i) {
+        if ((mmioRead32(&st.smmuIsoMmio, kSmmuTlbgstatus) & 1U) == 0U) {
+            mmioBarrier(nullptr);
+            return true;
+        }
+        IODelay(1U);
+    }
+    return false;
+}
+
+static bool stage2BackendPollLatched(void *ctx, uint64_t *outConfirmAbs);
+
 static void releaseSmmuTables(OrinDisplayState &st) {
     auto freeOne = [](IOBufferMemoryDescriptor *&desc, uint64_t *&virt, uint64_t &phys) {
         if (desc) {
@@ -916,6 +1089,7 @@ static void releaseSmmuTables(OrinDisplayState &st) {
         virt = nullptr;
         phys = 0ULL;
     };
+    freeOne(st.smmuL0Desc, st.smmuL0Virt, st.smmuL0Phys);
     freeOne(st.smmuL1Desc, st.smmuL1Virt, st.smmuL1Phys);
     freeOne(st.smmuL2SlotsDesc, st.smmuL2SlotsVirt, st.smmuL2SlotsPhys);
     freeOne(st.smmuL2BootDesc, st.smmuL2BootVirt, st.smmuL2BootPhys);
@@ -965,13 +1139,25 @@ static bool initStage2SmmuIso(OrinDisplayState &st) {
             else if (refCb < 128U) cbUsedHi |= (1ULL << (refCb - 64U));
         }
     }
+    // Read-only MC_SID diagnostic: verify MB1/MB2 programmed NVDISPLAYR/R1 to SID 0x01.
+    MmioRegion mcSidMmio = {};
+    if (mcSidMmio.mapRange(kMcSidBase, 0x1000ULL)) {
+        const uint32_t r0Ov = mmioRead32(&mcSidMmio, kMcSidNvdisplayrOff);
+        const uint32_t r0Sc = mmioRead32(&mcSidMmio, kMcSidNvdisplayrOff + 4U);
+        const uint32_t r1Ov = mmioRead32(&mcSidMmio, kMcSidNvdisplayr1Off);
+        const uint32_t r1Sc = mmioRead32(&mcSidMmio, kMcSidNvdisplayr1Off + 4U);
+        IOLog("orin-disp: Stage2 MC_SID nvdisplayr(0x490)=0x%08x/sec=0x%08x nvdisplayr1(0x508)=0x%08x/sec=0x%08x\n",
+              r0Ov, r0Sc, r1Ov, r1Sc);
+        mcSidMmio.unmap();
+    }
+
     uint32_t freeCb = 0xFFFFFFFFU;
     uint32_t cbOff = 0U;
     uint32_t diagLastOff = 0U;
     uint32_t diagLastSctlr = 0U;
     uint32_t diagLastCbar = 0U;
-    for (int32_t b = static_cast<int32_t>(numCb) - 1; b >= static_cast<int32_t>(numS2cb); --b) {
-        const uint32_t ub = static_cast<uint32_t>(b);
+    // Prefer low Context Banks (matching L4T CB[0..2]) rather than CB[127].
+    for (uint32_t ub = numS2cb; ub < numCb; ++ub) {
         const bool cbInUse = (ub < 64U) ? ((cbUsedLo & (1ULL << ub)) != 0ULL)
                                         : ((ub < 128U) && ((cbUsedHi & (1ULL << (ub - 64U))) != 0ULL));
         if (cbInUse) continue;
@@ -998,7 +1184,8 @@ static bool initStage2SmmuIso(OrinDisplayState &st) {
     }
 
     const size_t l3Bytes = static_cast<size_t>(kScanoutSlots) * kScanoutSlotMaxPages * sizeof(uint64_t);
-    if (!allocSmmuTablePage(&st.smmuL1Desc, &st.smmuL1Virt, &st.smmuL1Phys, 4096U) ||
+    if (!allocSmmuTablePage(&st.smmuL0Desc, &st.smmuL0Virt, &st.smmuL0Phys, 4096U) ||
+        !allocSmmuTablePage(&st.smmuL1Desc, &st.smmuL1Virt, &st.smmuL1Phys, 4096U) ||
         !allocSmmuTablePage(&st.smmuL2SlotsDesc, &st.smmuL2SlotsVirt, &st.smmuL2SlotsPhys, 4096U) ||
         !allocSmmuTablePage(&st.smmuL2BootDesc, &st.smmuL2BootVirt, &st.smmuL2BootPhys, 4096U) ||
         !allocSmmuTablePage(&st.smmuL3Desc, &st.smmuL3Virt, &st.smmuL3Phys, l3Bytes)) {
@@ -1019,6 +1206,10 @@ static bool initStage2SmmuIso(OrinDisplayState &st) {
         st.smmuIsoMmio.unmap();
         return false;
     }
+    // 4-level 48-bit VA root (L0[0] -> L1, matching L4T CB[2] TCR=0x00802010).
+    for (uint32_t i = 0U; i < 512U; ++i) st.smmuL0Virt[i] = 0ULL;
+    st.smmuL0Virt[0] = (st.smmuL1Phys & 0x0000FFFFFFFFF000ULL) | kSmmuIsoPteTable;
+    dmaCleanPoC(st.smmuL0Virt, 4096U);
     dmaCleanPoC(st.smmuL1Virt, 4096U);
     dmaCleanPoC(st.smmuL2SlotsVirt, 4096U);
     dmaCleanPoC(st.smmuL2BootVirt, 4096U);
@@ -1031,21 +1222,22 @@ static bool initStage2SmmuIso(OrinDisplayState &st) {
     st.smmuOrigSmr = mmioRead32(&st.smmuIsoMmio, kSmmuSmrBase + freeSlot * 4U);
     st.smmuOrigS2cr = mmioRead32(&st.smmuIsoMmio, kSmmuS2crBase + freeSlot * 4U);
 
-    // Program Context Bank while disabled.
-    const uint64_t ttbr0 = (static_cast<uint64_t>(st.smmuAsid) << 48) | st.smmuL1Phys;
+    // Program Context Bank while disabled (exact L4T Tegra234 CB register values).
+    const uint64_t ttbr0 = (static_cast<uint64_t>(st.smmuAsid) << 48) | st.smmuL0Phys;
     const uint64_t ttbr1 = (static_cast<uint64_t>(st.smmuAsid) << 48);
     mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbSctlr, 0U);
     mmioBarrier(nullptr);
     mmioWrite32(&st.smmuIsoMmio, pageSz + kSmmuGr1Cba2rOff + freeCb * 4U, kSmmuCba2rVa64);
     mmioWrite32(&st.smmuIsoMmio, pageSz + freeCb * 4U, kSmmuCbarS1S2Bypass);
+    mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbActlr, kSmmuCbActlrL4t);
     mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbTcr2, kSmmuCbTcr2Oa40);
-    mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbTcr, kSmmuCbTcr39Bit4k);
+    mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbTcr, kSmmuCbTcr48Bit4k);
     mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbTtbr0, static_cast<uint32_t>(ttbr0));
     mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbTtbr0 + 4U, static_cast<uint32_t>(ttbr0 >> 32));
     mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbTtbr1, static_cast<uint32_t>(ttbr1));
     mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbTtbr1 + 4U, static_cast<uint32_t>(ttbr1 >> 32));
     mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbMair0, kSmmuCbMair0NcWb);
-    mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbMair1, 0U);
+    mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbMair1, 0xFFFFFFFFU);
     mmioWrite32(&st.smmuIsoMmio, cbOff + kSmmuCbFsr, 0xFFFFFFFFU);
     if (!stage2SmmuTlbSync(st)) {
         stage2SmmuRollback(st, "tlb-sync-pre");
@@ -1061,20 +1253,60 @@ static bool initStage2SmmuIso(OrinDisplayState &st) {
         return false;
     }
 
-    // Bind SID 0x01 -> freeCb, keeping USFCFG=0 so unmatched ISO streams continue bypassing.
+    // Bind SID 0x01 -> freeCb with Tegra234 SMR.MASK=0x7F80 (matches L4T smr=0xFF800001),
+    // clear GFSR, flush global TLBs, and enable SMMU with L4T sCR0 (minus USFCFG).
     const uint32_t s2crVal = (kSmmuS2crTypeTrans << kSmmuS2crTypeShift) |
                              (freeCb & kSmmuS2crCbIdxMask) |
                              (exids ? kSmmuS2crExidValid : 0U);
-    const uint32_t smrVal = (exids ? 0U : kSmmuSmrValid) | static_cast<uint32_t>(kSidIsoNvdisplay);
+    const uint32_t smrVal = (exids ? 0U : kSmmuSmrValid) | kSmmuSmrTegra234Mask |
+                            static_cast<uint32_t>(kSidIsoNvdisplay);
+    mmioWrite32(&st.smmuIsoMmio, kSmmuGfsr, 0xFFFFFFFFU);
     mmioWrite32(&st.smmuIsoMmio, kSmmuS2crBase + freeSlot * 4U, s2crVal);
     mmioWrite32(&st.smmuIsoMmio, kSmmuSmrBase + freeSlot * 4U, smrVal);
-    mmioWrite32(&st.smmuIsoMmio, kSmmuScr0, scr0 & ~(kSmmuScr0ClientPd | kSmmuScr0Usfcfg));
+    (void)stage2SmmuGlobalTlbSync(st);
+    mmioWrite32(&st.smmuIsoMmio, kSmmuScr0, kSmmuScr0L4tNoUsf);
     mmioBarrier(nullptr);
-    IODelay(1000U);
+    (void)stage2SmmuGlobalTlbSync(st);
 
+    // Switch MC_SID NVDISPLAYR/NVDISPLAYR1 from UEFI passthrough (0x7f) to SID 0x01
+    // AFTER smmu_iso S1 is live with bootFbPhys identity-mapped (seamless transition, 0 glitch).
+    {
+        MmioRegion mcSidProg = {};
+        if (mcSidProg.mapRange(kMcSidBase, 0x1000ULL)) {
+            const uint32_t r0Ov = mmioRead32(&mcSidProg, kMcSidNvdisplayrOff);
+            const uint32_t r0Sc = mmioRead32(&mcSidProg, kMcSidNvdisplayrOff + 4U);
+            const uint32_t r1Ov = mmioRead32(&mcSidProg, kMcSidNvdisplayr1Off);
+            const uint32_t r1Sc = mmioRead32(&mcSidProg, kMcSidNvdisplayr1Off + 4U);
+            if ((r0Ov != kSidIsoNvdisplay || r1Ov != kSidIsoNvdisplay) &&
+                (r0Sc & 0x01000000U) == 0U && (r0Sc & 0x00000101U) == 0x00000101U &&
+                (r1Sc & 0x01000000U) == 0U && (r1Sc & 0x00000101U) == 0x00000101U) {
+                st.mcSidOrigR0 = r0Ov;
+                st.mcSidOrigR1 = r1Ov;
+                mmioWrite32(&mcSidProg, kMcSidNvdisplayrOff, kSidIsoNvdisplay);
+                mmioWrite32(&mcSidProg, kMcSidNvdisplayr1Off, kSidIsoNvdisplay);
+                mmioBarrier(nullptr);
+                st.mcSidProgrammed = true;
+                const uint32_t r0Rb = mmioRead32(&mcSidProg, kMcSidNvdisplayrOff);
+                const uint32_t r1Rb = mmioRead32(&mcSidProg, kMcSidNvdisplayr1Off);
+                IOLog("orin-disp: Stage2 MC_SID programmed nvdisplayr=0x%x->0x%x nvdisplayr1=0x%x->0x%x\n",
+                      r0Ov, r0Rb, r1Ov, r1Rb);
+            }
+            mcSidProg.unmap();
+        }
+    }
+    IOSleep(25);
+
+    const uint32_t rbScr0  = mmioRead32(&st.smmuIsoMmio, kSmmuScr0);
+    const uint32_t rbSacr  = mmioRead32(&st.smmuIsoMmio, kSmmuSacr);
+    const uint32_t rbSmr   = mmioRead32(&st.smmuIsoMmio, kSmmuSmrBase + freeSlot * 4U);
+    const uint32_t rbS2cr  = mmioRead32(&st.smmuIsoMmio, kSmmuS2crBase + freeSlot * 4U);
+    const uint32_t rbTcr   = mmioRead32(&st.smmuIsoMmio, cbOff + kSmmuCbTcr);
+    const uint32_t rbTcr2  = mmioRead32(&st.smmuIsoMmio, cbOff + kSmmuCbTcr2);
     const uint32_t postGfsr = mmioRead32(&st.smmuIsoMmio, kSmmuGfsr);
     const uint32_t postFsr = mmioRead32(&st.smmuIsoMmio, cbOff + kSmmuCbFsr);
-    if (postGfsr != 0U || (postFsr & kSmmuCbFsrFaultMask) != 0U) {
+    IOLog("orin-disp: Stage2 smmu_iso rb sCR0=0x%08x->0x%08x sACR=0x%08x smr=0x%08x s2cr=0x%08x cbSctlr=0x%08x tcr=0x%08x tcr2=0x%08x gfsr=0x%x fsr=0x%x\n",
+          scr0, rbScr0, rbSacr, rbSmr, rbS2cr, cbSctlr, rbTcr, rbTcr2, postGfsr, postFsr);
+    if ((rbScr0 & kSmmuScr0ClientPd) != 0U || postGfsr != 0U || (postFsr & kSmmuCbFsrFaultMask) != 0U) {
         IOLog("orin-disp: Stage2 smmu_iso post-enable fault gfsr=0x%08x cbFsr=0x%08x far=0x%08x_%08x\n",
               postGfsr, postFsr,
               mmioRead32(&st.smmuIsoMmio, cbOff + kSmmuCbFar + 4U),
@@ -1086,9 +1318,9 @@ static bool initStage2SmmuIso(OrinDisplayState &st) {
 
     st.stage2SmmuActive = true;
     __atomic_store_n(&orin_disp_stage2_smmu, 1U, __ATOMIC_RELEASE);
-    IOLog("orin-disp: Stage2 smmu_iso S1 ACTIVE slot=%u cb=%u cbOff=0x%x l1Pa=0x%llx bootIdMap=0x%llx+%llx\n",
-          freeSlot, freeCb, cbOff,
-          static_cast<unsigned long long>(st.smmuL1Phys),
+    IOLog("orin-disp: Stage2 smmu_iso S1 ACTIVE slot=%u cb=%u smr=0x%08x cbOff=0x%x l0Pa=0x%llx bootIdMap=0x%llx+%llx\n",
+          freeSlot, freeCb, smrVal, cbOff,
+          static_cast<unsigned long long>(st.smmuL0Phys),
           static_cast<unsigned long long>(st.bootFbPhys),
           static_cast<unsigned long long>(st.bootFbBytes));
     return true;
@@ -1108,26 +1340,63 @@ static bool stage2MoveCursor(int32_t x, int32_t y, bool visible) {
 }
 
 static bool stage2SubmitWin0Flip(OrinDisplayState &st, uint32_t hCtxDma, uint32_t strideBytes,
-                                 bool nonTearing, uint32_t format = orin_dce::kNvc67eFmtA8R8G8B8) {
+                                 bool nonTearing, uint32_t format) {
     if (!st.stage2Win0Ready || !st.dispMmio.base || !st.win0PbVirt) return false;
+    const uint32_t prevArmedCtx = mmioRead32(&st.dispMmio, udispWinAssy(0U) + 0x800U + 0x240U);
+    const uint64_t preVb = __atomic_load_n(&orin_disp_vblank_irqs, __ATOMIC_ACQUIRE);
+
+    uint32_t hNotifCtx = 0U;
+    uint32_t notifOff16B = 0U;
+    if (st.win0NotifReady && st.win0NotifActive && st.win0NotifVirt) {
+        // 64 cacheline-isolated notifier slots (64 B stride = 4 * 16B units; max offset 252 fits 8-bit field).
+        const uint32_t slot = (++st.win0NotifSeq) & 0x3FU;
+        uint8_t *slotPtr = st.win0NotifVirt + slot * 64U;
+        auto *n = reinterpret_cast<volatile uint32_t *>(slotPtr);
+        n[0] = 0U; // NV_DISP_NOTIFIER__0_STATUS_NOT_BEGUN
+        n[1] = 0U;
+        n[2] = 1U; // TIMESTAMP_LO_INVALID
+        n[3] = 0U; // TIMESTAMP_HI_INVALID
+        dmaCleanInvPoC(slotPtr, 64U);
+        hNotifCtx = kStage2NotifCtxHandle;
+        notifOff16B = slot * 4U;
+        __atomic_store_n(&st.lastPresentedNotifSlot, slot, __ATOMIC_RELEASE);
+    }
+
     bool wrapped = false;
     bool ok = false;
     if (!st.win0AssySeeded) {
         orin_dce::Nvc67eWinTemplate tpl = st.win0Tpl;
         tpl.params = format & 0xFFU;
-        ok = st.win0Pb.encodeFullFlip(hCtxDma, strideBytes, nonTearing, tpl, true /*releaseElv*/, &wrapped);
+        ok = st.win0Pb.encodeFullFlip(hCtxDma, strideBytes, nonTearing, tpl, true /*releaseElv*/,
+                                      &wrapped, hNotifCtx, notifOff16B, st.win0Mpi);
         if (ok) st.win0AssySeeded = true;
     } else {
-        ok = st.win0Pb.encodeFlip(hCtxDma, strideBytes, nonTearing, format, true /*releaseElv*/, &wrapped);
+        ok = st.win0Pb.encodeFlip(hCtxDma, strideBytes, nonTearing, format, true /*releaseElv*/,
+                                  &wrapped, hNotifCtx, notifOff16B, st.win0Mpi);
     }
     if (!ok) return false;
     dmaCleanPoC(st.win0PbVirt, st.win0Pb.sizeBytes);
     __asm__ volatile("dsb sy" ::: "memory");
-    mmioWrite32(&st.dispMmio, udispWinAssy(0U) + 0x00U, st.win0Pb.putBytes);
-    __asm__ volatile("dsb sy" ::: "memory");
+    const uint64_t subNow = nowUs();
+    if (st.prevFlipSubmitUs != 0ULL && subNow > st.prevFlipSubmitUs) {
+        const uint64_t fdt = subNow - st.prevFlipSubmitUs;
+        if (fdt < 50000ULL) {
+            st.activeFlipDtSumUs += fdt;
+            ++st.activeFlipSamples;
+        }
+    }
+    st.prevFlipSubmitUs = subNow;
+    st.lastPresentedPrevCtx = prevArmedCtx;
+    st.lastPresentedVblank  = preVb;
     st.lastPresentedCtx = hCtxDma;
     st.lastPresentedPut = st.win0Pb.putBytes;
-    st.lastPresentedAtUs = nowUs();
+    st.lastPresentedSubmitLine = mmioRead32(&st.dispMmio, udispWinAssy(0U) + orin_dce::kNvc67eGetLine) & 0xFFFFU;
+    __atomic_store_n(&st.lastPresentedAtUs, subNow, __ATOMIC_RELEASE);
+    st.lastPresentedArmed = false;
+    st.lastPresentedArmedVb = 0ULL;
+    __atomic_store_n(&st.lastPresentedLatched, 0U, __ATOMIC_RELEASE);
+    mmioWrite32(&st.dispMmio, udispWinAssy(0U) + 0x00U, st.win0Pb.putBytes);
+    __asm__ volatile("dsb sy" ::: "memory");
     return true;
 }
 
@@ -1182,6 +1451,69 @@ static bool stage2BackendQuerySurfaceFences(void *ctx, const native_dpu::Surface
     return true;
 }
 
+extern "C" void nvgpu_flush_l2_for_display(void);
+
+static void stage2FlushSlotPagesCpu(OrinDisplayState &st, uint32_t slot) {
+    if (st.stage2SmmuActive && st.smmuL3Virt && slot < kScanoutSlots) {
+        const uint64_t *slotL3 = st.smmuL3Virt + static_cast<size_t>(slot) * kScanoutSlotMaxPages;
+        uint64_t runStart = 0ULL;
+        uint64_t runBytes = 0ULL;
+        for (uint32_t i = 0U; i < kScanoutSlotMaxPages; ++i) {
+            const uint64_t pte = slotL3[i];
+            if ((pte & 3ULL) != 3ULL) break;
+            const uint64_t pa = pte & 0x0000FFFFFFFFF000ULL;
+            if (runBytes == 0ULL) {
+                runStart = pa;
+                runBytes = 4096ULL;
+            } else if (pa == runStart + runBytes && runBytes < (16ULL << 20)) {
+                runBytes += 4096ULL;
+            } else {
+                flush_dcache64(static_cast<addr64_t>(runStart), static_cast<unsigned>(runBytes), 1);
+                runStart = pa;
+                runBytes = 4096ULL;
+            }
+        }
+        if (runBytes > 0ULL) {
+            flush_dcache64(static_cast<addr64_t>(runStart), static_cast<unsigned>(runBytes), 1);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        return;
+    }
+
+    const auto &ss = st.scanoutSlots[slot];
+    if (ss.physBase && ss.sizeBytes <= (32ULL << 20)) {
+        flush_dcache64(static_cast<addr64_t>(ss.physBase), static_cast<unsigned>(ss.sizeBytes), 1);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+}
+
+static unsigned stage2FlushMode(void) {
+    // orin-disp-flush:
+    //   0 = off
+    //   1 = GA10B L2 flush + full 8.3 MiB CPU dcache clean every flip
+    //   2 = (default) GA10B L2 flush on every flip (~20 us) + one-time CPU dcache clean on slot map
+    //       (GA10B is dma-coherent via SCF, so GPU-rendered WindowServer scanouts only dirty GA10B L2).
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned v = 2U;
+        PE_parse_boot_argn("orin-disp-flush", &v, sizeof(v));
+        cached = (v <= 2U) ? static_cast<int>(v) : 2;
+    }
+    return static_cast<unsigned>(cached);
+}
+
+static void stage2FlushScanoutToDram(OrinDisplayState &st, uint32_t slot) {
+    const unsigned mode = stage2FlushMode();
+    if (mode == 0U) return;
+
+    nvgpu_flush_l2_for_display();
+    if (mode == 1U) {
+        stage2FlushSlotPagesCpu(st, slot);
+    } else {
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+}
+
 static bool stage2BackendPresent(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
                                  bool /*fastFlip*/, uint64_t *outLatchHint) {
     auto *st = static_cast<OrinDisplayState *>(ctx);
@@ -1194,22 +1526,68 @@ static bool stage2BackendPresent(void *ctx, const native_dpu::LayerDesc *layers,
     uint32_t slot = 0U;
     if (!stage2SlotFromIova(layers[0].iova, &slot)) return false;
     const auto &ss = st->scanoutSlots[slot];
-    // Tegra234 is dma-coherent; skip redundant per-flip flush_dcache64 unless explicitly requested.
-    static int flushOptIn = -1;
-    if (flushOptIn < 0) {
-        unsigned v = 0U;
-        PE_parse_boot_argn("orin-disp-flush", &v, sizeof(v));
-        flushOptIn = (v != 0U) ? 1 : 0;
+    const uint64_t ft0 = nowUs();
+    stage2FlushScanoutToDram(*st, slot);
+    const uint64_t ft1 = nowUs();
+    if (ft1 >= ft0) {
+        st->flushTotalUs += (ft1 - ft0);
+        ++st->flushSamples;
     }
-    if (flushOptIn == 1 && ss.physBase && ss.sizeBytes <= (32ULL << 20)) {
-        flush_dcache64(static_cast<addr64_t>(ss.physBase), static_cast<unsigned>(ss.sizeBytes), 1);
+    const uint32_t curLine = mmioRead32(&st->dispMmio, udispWinAssy(0U) + orin_dce::kNvc67eGetLine) & 0xFFFFU;
+    bool subOk = false;
+    if (st->stage2VblankImmReady && curLine > st->stage2ElvSafeLine && curLine < st->stage2VfpStartLine) {
+        // Post-ELV active scanout: defer until dark VFP/VSync and flip tear-free via
+        // VBlank-gated IMMEDIATE. (stage2SubmitWin0Flip records activeFlipDtSumUs once.)
+        const uint64_t subNow = nowUs();
+        st->pendingImmCtx = ss.ctxHandle;
+        st->pendingImmStride = layers[0].stride;
+        st->pendingImmFormat = orin_dce::kNvc67eFmtA8R8G8B8;
+        st->pendingImmSubmitUs = subNow;
+        st->pendingImmSubmitLine = curLine;
+        __atomic_store_n(&st->lastPresentedLatched, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&st->pendingImmFlip, 1U, __ATOMIC_RELEASE);
+        subOk = true;
+    } else if (st->stage2VblankImmReady && (curLine >= st->stage2VfpStartLine || curLine < st->stage2LoadvLine)) {
+        // Already inside dark Vertical Blanking before LOADV: flip IMMEDIATE tear-free right now.
+        subOk = stage2SubmitWin0Flip(*st, ss.ctxHandle, layers[0].stride, false /*IMMEDIATE in VBlank*/);
+        if (subOk) __atomic_fetch_add(&st->stage2ImmFlips, 1ULL, __ATOMIC_RELAXED);
+    } else {
+        // Normal hardware NON_TEARING flip (enters ARMED in ~36 us, latches atomically at LOADV).
+        subOk = stage2SubmitWin0Flip(*st, ss.ctxHandle, layers[0].stride, true /*NON_TEARING*/);
     }
-    if (!stage2SubmitWin0Flip(*st, ss.ctxHandle, layers[0].stride, true)) return false;
+    if (!subOk) return false;
     const uint64_t f = __atomic_fetch_add(&orin_disp_stage2_flips, 1ULL, __ATOMIC_RELAXED) + 1ULL;
     if (f == 1ULL || f == 60ULL || (f % 600ULL) == 0ULL) {
-        IOLog("orin-disp: Stage2 ZERO-COPY FLIP #%llu slot=%u pa=0x%llx stride=%u put=0x%x\n",
+        const uint32_t curGfsr = st->stage2SmmuActive ? mmioRead32(&st->smmuIsoMmio, kSmmuGfsr) : 0U;
+        const uint32_t curFsr  = st->stage2SmmuActive ? mmioRead32(&st->smmuIsoMmio, st->smmuCbOff + kSmmuCbFsr) : 0U;
+        const uint64_t avgFlush = st->flushSamples ? (st->flushTotalUs / st->flushSamples) : 0ULL;
+        const uint64_t avgLatch = st->latchSamples ? (st->latchTotalUs / st->latchSamples) : 0ULL;
+        const uint64_t minLatch = st->latchSamples ? st->latchMinUs : 0ULL;
+        const uint64_t avgFlipDt = st->activeFlipSamples ? (st->activeFlipDtSumUs / st->activeFlipSamples) : 0ULL;
+        const uint64_t activeFps = avgFlipDt ? (1000000ULL / avgFlipDt) : 0ULL;
+        IOLog("orin-disp: Stage2 ZERO-COPY FLIP #%llu slot=%u pa=0x%llx stride=%u put=0x%x gfsr=0x%x fsr=0x%x flush=%lluus notif=%u imm=%llu latch=%llu/%llu/%lluus late=%llu line=%u->%u actDt=%lluus(%llufps)\n",
               static_cast<unsigned long long>(f), slot,
-              static_cast<unsigned long long>(ss.physBase), layers[0].stride, st->lastPresentedPut);
+              static_cast<unsigned long long>(ss.physBase), layers[0].stride, st->lastPresentedPut,
+              curGfsr, curFsr, static_cast<unsigned long long>(avgFlush),
+              st->win0NotifActive ? 1U : 0U,
+              static_cast<unsigned long long>(__atomic_load_n(&st->stage2ImmFlips, __ATOMIC_RELAXED)),
+              static_cast<unsigned long long>(minLatch),
+              static_cast<unsigned long long>(avgLatch),
+              static_cast<unsigned long long>(st->latchMaxUs),
+              static_cast<unsigned long long>(st->latchLateCount),
+              st->lastPresentedSubmitLine, st->lastPresentedLatchLine,
+              static_cast<unsigned long long>(avgFlipDt),
+              static_cast<unsigned long long>(activeFps));
+        // Reset per-window stats every 600 flips so steady-state drag numbers aren't masked by boot.
+        if (f >= 600ULL) {
+            st->latchTotalUs = 0ULL;
+            st->latchSamples = 0ULL;
+            st->latchMinUs = UINT64_MAX;
+            st->latchMaxUs = 0ULL;
+            st->latchLateCount = 0ULL;
+            st->activeFlipDtSumUs = 0ULL;
+            st->activeFlipSamples = 0ULL;
+        }
     }
     if (outLatchHint) *outLatchHint = mach_absolute_time();
     return true;
@@ -1218,12 +1596,73 @@ static bool stage2BackendPresent(void *ctx, const native_dpu::LayerDesc *layers,
 static bool stage2BackendPollLatched(void *ctx, uint64_t *outConfirmAbs) {
     auto *st = static_cast<OrinDisplayState *>(ctx);
     if (!st || !st->stage2Win0Ready || !st->dispMmio.base) return true;
+    if (__atomic_load_n(&st->pendingImmFlip, __ATOMIC_ACQUIRE) != 0U) {
+        return false;
+    }
     const uint32_t getOff = mmioRead32(&st->dispMmio, udispWinAssy(0U) + 0x04U);
-    const uint32_t armedCtx = mmioRead32(&st->dispMmio, udispWinAssy(0U) + 0x800U + 0x240U);
-    const bool latched = (getOff == st->lastPresentedPut) && (armedCtx == st->lastPresentedCtx);
-    if (latched && outConfirmAbs) {
-        const uint64_t vb = __atomic_load_n(&orin_disp_vblank_last_abs, __ATOMIC_ACQUIRE);
-        *outConfirmAbs = vb ? vb : mach_absolute_time();
+    if (getOff != st->lastPresentedPut) {
+        return false;
+    }
+
+    bool latched = false;
+    if (st->win0NotifActive && st->win0NotifVirt) {
+        // Hardware-exact NVC67E LOADV completion notifier: NVDisplay writes STATUS=BEGUN(1)
+        // or FINISHED(2) to this 64B-isolated DRAM slot at the exact LOADV edge when
+        // ARMED -> ACTIVE promotes the new surface onto HDMI (and the previous surface
+        // is 100% off-screen).
+        const uint32_t slot = __atomic_load_n(&st->lastPresentedNotifSlot, __ATOMIC_ACQUIRE) & 0x3FU;
+        uint8_t *slotPtr = st->win0NotifVirt + slot * 64U;
+        dmaCleanInvPoC(slotPtr, 64U);
+        const uint32_t w0 = *reinterpret_cast<const volatile uint32_t *>(slotPtr);
+        const uint32_t status = (w0 >> orin_dce::kNvDispNotifStatusShift) &
+                                orin_dce::kNvDispNotifStatusMask;
+        latched = (status != orin_dce::kNvDispNotifStatusNotBegun);
+    } else {
+        // VBlank-gated fallback: NVC67E promotes ASSY -> ARMED within ~50 us (BEFORE LOADV),
+        // so ARMED matching lastPresentedCtx is NOT yet on-screen. Wait until at least one
+        // hardware VBlank has elapsed AFTER the flip entered ARMED so the previous scanout
+        // surface is never retired back to WindowServer mid-frame.
+        const uint32_t armedCtx = mmioRead32(&st->dispMmio, udispWinAssy(0U) + 0x800U + 0x240U);
+        if (armedCtx == st->lastPresentedCtx) {
+            const uint64_t curVb = __atomic_load_n(&orin_disp_vblank_irqs, __ATOMIC_ACQUIRE);
+            if (!st->lastPresentedArmed) {
+                st->lastPresentedArmed = true;
+                st->lastPresentedArmedVb = curVb;
+            }
+            latched = (curVb > st->lastPresentedArmedVb);
+        }
+    }
+
+    if (latched) {
+        if (__atomic_exchange_n(&st->lastPresentedLatched, 1U, __ATOMIC_ACQ_REL) == 0U) {
+            const uint64_t now = nowUs();
+            st->lastPresentedLatchLine = mmioRead32(&st->dispMmio, udispWinAssy(0U) + orin_dce::kNvc67eGetLine) & 0xFFFFU;
+            const uint64_t subAt = __atomic_load_n(&st->lastPresentedAtUs, __ATOMIC_ACQUIRE);
+            if (now >= subAt) {
+                const uint64_t dt = now - subAt;
+                st->latchTotalUs += dt;
+                ++st->latchSamples;
+                if (dt < st->latchMinUs) st->latchMinUs = dt;
+                if (dt > st->latchMaxUs) st->latchMaxUs = dt;
+                if (dt > 17500ULL) {
+                    ++st->latchLateCount;
+                    static uint32_t lateLog = 0U;
+                    if (lateLog++ < 8U) {
+                        IOLog("orin-disp: Stage2 LATE FLIP #%u dt=%lluus line=%u->%u mpi=%u\n",
+                              lateLog, static_cast<unsigned long long>(dt),
+                              st->lastPresentedSubmitLine, st->lastPresentedLatchLine, st->win0Mpi);
+                    }
+                }
+            }
+        }
+        if (outConfirmAbs) {
+            if (st->win0NotifActive) {
+                *outConfirmAbs = mach_absolute_time();
+            } else {
+                const uint64_t vb = __atomic_load_n(&orin_disp_vblank_last_abs, __ATOMIC_ACQUIRE);
+                *outConfirmAbs = vb ? vb : mach_absolute_time();
+            }
+        }
     }
     return latched;
 }
@@ -1504,8 +1943,33 @@ static bool startDceStage2Scanout(OrinDisplayState &st, uint32_t activeHead) {
           st.win0Tpl.sizeIn, st.win0Tpl.sizeOut, st.win0Tpl.scaler,
           st.win0Tpl.compCtl, st.win0Tpl.compAlpha, st.win0Tpl.compFactor);
 
-    // 6. Non-destructive hardware self-flip proof onto UEFI's own GOP framebuffer PA
-    //    (with RELEASE_ELV=1 & INTERLOCK=0 so FE promotes ASSY -> ARMED on next VBlank).
+    // 6. Allocate 4 KiB NISO completion notifier page (64 cacheline-isolated slots) and bind
+    //    kStage2NotifCtxHandle in DISP_INST_MEM (read/write, sysmem via smmu_niso0 bypass).
+    st.win0NotifReady = false;
+    st.win0NotifActive = false;
+    st.win0NotifDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, dmaOpts, 4096U, 0x000000FFFFFFF000ULL);
+    if (st.win0NotifDesc && st.win0NotifDesc->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+        IOByteCount nSeg = 0U;
+        st.win0NotifPhys = static_cast<uint64_t>(st.win0NotifDesc->getPhysicalSegment(0U, &nSeg, kIOMemoryMapperNone));
+        st.win0NotifVirt = static_cast<uint8_t *>(st.win0NotifDesc->getBytesNoCopy());
+        if (st.win0NotifVirt && nSeg >= 4096U && (st.win0NotifPhys & 0xFFFULL) == 0ULL &&
+            (st.win0NotifPhys >> 40) == 0ULL) {
+            __builtin_memset(st.win0NotifVirt, 0, 4096U);
+            dmaCleanInvPoC(st.win0NotifVirt, 4096U);
+            if (dispInstMemWriteCtxDma(st.dispInstVirt, kStage2NotifInstOff,
+                                       st.win0NotifPhys, 4096U, false /*blockLinear*/, true /*readWrite*/) &&
+                stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, kStage2NotifCtxHandle,
+                                            kStage2NotifInstOff, kDispChnNumWin0)) {
+                dmaCleanPoC(st.dispInstVirt, kDispInstMemBytes);
+                st.win0NotifReady = true;
+                st.win0NotifActive = true; // Tentatively enable for SELF-FLIP hardware proof
+            }
+        }
+    }
+
+    // 6b. Non-destructive hardware self-flip proof onto UEFI's own GOP framebuffer PA
+    //     (with RELEASE_ELV=1 & INTERLOCK=0 so FE promotes ASSY -> ARMED -> ACTIVE at LOADV).
     const uint64_t flipT0 = nowUs();
     if (!stage2SubmitWin0Flip(st, kStage2BootCtxHandle, static_cast<uint32_t>(st.bootFbStride), true)) {
         IOLog("orin-disp: Stage2 self-flip encode failed (stride=%llu)\n",
@@ -1516,9 +1980,18 @@ static bool startDceStage2Scanout(OrinDisplayState &st, uint32_t activeHead) {
     bool selfLatched = false;
     const uint64_t flipDeadline = nowUs() + 50000ULL;
     while (nowUs() < flipDeadline) {
-        if (stage2BackendPollLatched(&st, nullptr)) {
-            selfLatched = true;
-            break;
+        if (st.win0NotifActive) {
+            if (stage2BackendPollLatched(&st, nullptr)) {
+                selfLatched = true;
+                break;
+            }
+        } else {
+            const uint32_t g = mmioRead32(&st.dispMmio, udispWinAssy(0U) + 0x04U);
+            const uint32_t a = mmioRead32(&st.dispMmio, udispWinAssy(0U) + 0x800U + 0x240U);
+            if (g == st.lastPresentedPut && a == kStage2BootCtxHandle) {
+                selfLatched = true;
+                break;
+            }
         }
         IOSleep(1);
     }
@@ -1529,12 +2002,31 @@ static bool startDceStage2Scanout(OrinDisplayState &st, uint32_t activeHead) {
     const uint32_t postCtx  = mmioRead32(&st.dispMmio, udispWinAssy(0U) + 0x800U + 0x240U);
     const uint32_t postPres = mmioRead32(&st.dispMmio, udispWinAssy(0U) + 0x800U + kNvc67eSetPresentControl);
     const uint32_t winLine  = mmioRead32(&st.dispMmio, udispWinAssy(0U) + kNvc67eGetLine);
-    IOLog("orin-disp: Stage2 SELF-FLIP %s lat=%lluus post(put=0x%x get=0x%x assyCtx=0x%08x armedCtx=0x%08x armedPres=0x%x want=0x%08x winLine=0x%08x)\n",
+    uint32_t notifW0 = 0U, notifW2 = 0U, notifW3 = 0U;
+    if (st.win0NotifReady && st.win0NotifVirt) {
+        uint8_t *slotPtr = st.win0NotifVirt + st.lastPresentedNotifSlot * 64U;
+        dmaCleanInvPoC(slotPtr, 64U);
+        const auto *n = reinterpret_cast<const volatile uint32_t *>(slotPtr);
+        notifW0 = n[0];
+        notifW2 = n[2];
+        notifW3 = n[3];
+    }
+    if (st.win0NotifActive && !selfLatched) {
+        // Hardware notifier did not write within 50 ms; fall back to VBlank-gated latch
+        // if FE still promoted ASSY -> ARMED cleanly.
+        IOLog("orin-disp: Stage2 NOTIFIER silent pa=0x%llx w0=0x%08x w2=0x%08x w3=0x%08x -> VBlank-gated fallback\n",
+              static_cast<unsigned long long>(st.win0NotifPhys), notifW0, notifW2, notifW3);
+        st.win0NotifActive = false;
+        st.win0AssySeeded = false; // Re-seed ASSY with hNotifCtx=0 on next flip
+        selfLatched = (postGet == st.lastPresentedPut && postCtx == kStage2BootCtxHandle);
+    }
+    IOLog("orin-disp: Stage2 SELF-FLIP %s lat=%lluus notif=%u(w0=0x%08x ts=0x%08x_%08x) post(put=0x%x get=0x%x assyCtx=0x%08x armedCtx=0x%08x armedPres=0x%x want=0x%08x winLine=0x%08x)\n",
           selfLatched ? "PASS" : "TIMEOUT", static_cast<unsigned long long>(flipLatUs),
+          st.win0NotifActive ? 1U : 0U, notifW0, notifW3, notifW2,
           postPut, postGet, postAssy, postCtx, postPres, kStage2BootCtxHandle, winLine);
 
     // 7. If Step 6 latched cleanly, prove a REAL 2-handle A->B->A dynamic DISP_INST_MEM +
-    //    fast-path 8-method encodeFlip() roundtrip (0xD000B000 -> 0xD000B001 -> 0xD000B000)
+    //    fast-path encodeFlip() roundtrip (0xD000B000 -> 0xD000B001 -> 0xD000B000)
     //    using full bootFbBytes (NVDisplay FE mcheck requires limit-base+1 >= height*stride!).
     if (selfLatched && st.bootFbBytes >= st.bootFbStride * st.height) {
         constexpr uint32_t kStage2AltCtxHandle = 0xD000B001U;
@@ -1547,39 +2039,120 @@ static bool startDceStage2Scanout(OrinDisplayState &st, uint32_t activeHead) {
                             kStage2AltInstOff, kDispChnNumWin0);
         dmaCleanPoC(st.dispInstVirt, kDispInstMemBytes);
 
+        auto waitBootFlip = [&](uint32_t wantCtx) -> bool {
+            const uint64_t dl = nowUs() + 50000ULL;
+            while (nowUs() < dl) {
+                if (st.win0NotifActive) {
+                    if (stage2BackendPollLatched(&st, nullptr)) return true;
+                    // Tight 25us poll near LOADV (~1.7 scanlines) to measure exact hardware loadvLine.
+                    IODelay(25U);
+                    continue;
+                } else {
+                    const uint32_t g = mmioRead32(&st.dispMmio, udispWinAssy(0U) + 0x04U);
+                    const uint32_t a = mmioRead32(&st.dispMmio, udispWinAssy(0U) + 0x800U + 0x240U);
+                    if (g == st.lastPresentedPut && a == wantCtx) {
+                        IOSleep(17); // Wait 1 full frame before VBlank worker starts
+                        return true;
+                    }
+                }
+                IOSleep(1);
+            }
+            return false;
+        };
+
         const uint64_t tAlt = nowUs();
         bool altLatched = false;
         if (stage2SubmitWin0Flip(st, kStage2AltCtxHandle, static_cast<uint32_t>(st.bootFbStride), true)) {
-            const uint64_t dl = nowUs() + 50000ULL;
-            while (nowUs() < dl) {
-                if (stage2BackendPollLatched(&st, nullptr)) { altLatched = true; break; }
-                IOSleep(1);
-            }
+            altLatched = waitBootFlip(kStage2AltCtxHandle);
         }
         const uint64_t altLatUs = nowUs() - tAlt;
         const uint32_t altAssy  = mmioRead32(&st.dispMmio, udispWinAssy(0U) + 0x240U);
         const uint32_t altArmed = mmioRead32(&st.dispMmio, udispWinAssy(0U) + 0x800U + 0x240U);
+        const uint32_t altLine  = mmioRead32(&st.dispMmio, udispWinAssy(0U) + kNvc67eGetLine) & 0xFFFFU;
 
         // Immediately restore boot handle (0xD000B000).
         const uint64_t tRest = nowUs();
         bool restLatched = false;
         if (stage2SubmitWin0Flip(st, kStage2BootCtxHandle, static_cast<uint32_t>(st.bootFbStride), true)) {
-            const uint64_t dl = nowUs() + 50000ULL;
-            while (nowUs() < dl) {
-                if (stage2BackendPollLatched(&st, nullptr)) { restLatched = true; break; }
-                IOSleep(1);
-            }
+            restLatched = waitBootFlip(kStage2BootCtxHandle);
         }
         const uint64_t restLatUs = nowUs() - tRest;
         const uint32_t restArmed = mmioRead32(&st.dispMmio, udispWinAssy(0U) + 0x800U + 0x240U);
-        IOLog("orin-disp: Stage2 A->B->A HW-FLIP alt=%u(asy=0x%08x arm=0x%08x %lluus) restore=%u(arm=0x%08x %lluus)\n",
-              altLatched ? 1U : 0U, altAssy, altArmed, static_cast<unsigned long long>(altLatUs),
-              restLatched ? 1U : 0U, restArmed, static_cast<unsigned long long>(restLatUs));
+        const uint32_t restLine  = mmioRead32(&st.dispMmio, udispWinAssy(0U) + kNvc67eGetLine) & 0xFFFFU;
+        if (st.win0NotifActive && altLatched && restLatched && restLine < 16384U) {
+            st.stage2LoadvLine = restLine;
+            st.stage2LoadvLineMeasured = true;
+        }
+        IOLog("orin-disp: Stage2 A->B->A HW-FLIP alt=%u(asy=0x%08x arm=0x%08x %lluus line=%u) restore=%u(arm=0x%08x %lluus line=%u) loadvLine=%u\n",
+              altLatched ? 1U : 0U, altAssy, altArmed, static_cast<unsigned long long>(altLatUs), altLine,
+              restLatched ? 1U : 0U, restArmed, static_cast<unsigned long long>(restLatUs), restLine,
+              st.stage2LoadvLine);
+
+        // Read live HEAD raster blanking boundaries from NVC67D CORE ARMED and prove
+        // VBlank-gated BEGIN_MODE_IMMEDIATE completes tear-free (<500us, before active start).
+        const uint32_t hOff = kUdispCoreArmed + activeHead * 0x400U;
+        const uint32_t rSz  = mmioRead32(&st.dispMmio, hOff + 0x2064U);
+        const uint32_t rBe  = mmioRead32(&st.dispMmio, hOff + 0x206CU);
+        const uint32_t rBs  = mmioRead32(&st.dispMmio, hOff + 0x2070U);
+        const uint32_t vTot = (rSz >> 16) & 0x7FFFU;
+        const uint32_t vBe  = (rBe >> 16) & 0x7FFFU;
+        const uint32_t vBs  = (rBs >> 16) & 0x7FFFU;
+        if (vTot >= 260U && vBs > vBe && vBs < vTot) {
+            st.stage2ActiveStartLine = vBe + 1U;
+            st.stage2VfpStartLine = vBs + 1U;
+        }
+        unsigned immOpt = 0U;
+        PE_parse_boot_argn("orin-disp-vblank-imm", &immOpt, sizeof(immOpt));
+        st.stage2VblankImmReady = false;
+        if (immOpt != 0U && st.win0NotifActive && altLatched && restLatched) {
+            // Wait for dark VBlank (VBP lines 5..30, strictly before active line 41),
+            // then prove IMMEDIATE completes in <600us inside dark VBlank (tear-free).
+            const uint64_t waitDl = nowUs() + 25000ULL;
+            while (nowUs() < waitDl) {
+                const uint32_t cl = mmioRead32(&st.dispMmio, udispWinAssy(0U) + kNvc67eGetLine) & 0xFFFFU;
+                if (cl >= st.stage2VfpStartLine || (cl + 10U < st.stage2ActiveStartLine)) break;
+                IODelay(20U);
+            }
+            const uint32_t immSubL = mmioRead32(&st.dispMmio, udispWinAssy(0U) + kNvc67eGetLine) & 0xFFFFU;
+            const uint64_t immT0 = nowUs();
+            bool immDone = false;
+            if (stage2SubmitWin0Flip(st, kStage2AltCtxHandle, static_cast<uint32_t>(st.bootFbStride), false /*IMMEDIATE*/)) {
+                const uint64_t immDl = nowUs() + 20000ULL;
+                while (nowUs() < immDl) {
+                    if (stage2BackendPollLatched(&st, nullptr)) { immDone = true; break; }
+                    IODelay(20U);
+                }
+            }
+            const uint64_t immLatUs = nowUs() - immT0;
+            const uint32_t immLatL = mmioRead32(&st.dispMmio, udispWinAssy(0U) + kNvc67eGetLine) & 0xFFFFU;
+            // NVC67E_GET_LINE jumps from VBP (~18) to precomp spool-up line (~46) right at VBlank exit.
+            const bool inBlank = (immLatL >= st.stage2VfpStartLine || immLatL <= st.stage2ActiveStartLine + 12U);
+            st.stage2VblankImmReady = (immDone && immLatUs < 600ULL && inBlank);
+            IOLog("orin-disp: Stage2 VBLANK-IMM proof ok=%u ready=%u sub=%u->lat=%u lat=%lluus (vfp=%u act=%u)\n",
+                  immDone ? 1U : 0U, st.stage2VblankImmReady ? 1U : 0U,
+                  immSubL, immLatL, static_cast<unsigned long long>(immLatUs),
+                  st.stage2VfpStartLine, st.stage2ActiveStartLine);
+            // Restore boot handle via normal NON_TEARING flip.
+            if (stage2SubmitWin0Flip(st, kStage2BootCtxHandle, static_cast<uint32_t>(st.bootFbStride), true)) {
+                (void)waitBootFlip(kStage2BootCtxHandle);
+            }
+        }
+
+        // Reset boot-probe latch stats so runtime telemetry only tracks live WindowServer flips.
+        st.latchTotalUs = 0ULL;
+        st.latchSamples = 0ULL;
+        st.latchMinUs = UINT64_MAX;
+        st.latchMaxUs = 0ULL;
+        st.latchLateCount = 0ULL;
+        st.prevFlipSubmitUs = 0ULL;
+        st.activeFlipDtSumUs = 0ULL;
+        st.activeFlipSamples = 0ULL;
     }
 
     if (selfLatched && st.flipMode == 1U && &native_dpu_register_backend) {
-        if (st.smmuMode != 0U) {
-            (void)initStage2SmmuIso(st);
+        if (st.smmuMode != 0U && !initStage2SmmuIso(st)) {
+            IOLog("orin-disp: Stage2 smmu_iso unavailable/unproven -> keeping clean GOP copy\n");
+            return false;
         }
         st.stage2FlipActive = true;
         __builtin_memset(&st.backendOps, 0, sizeof(st.backendOps));
@@ -2203,6 +2776,9 @@ extern "C" uint32_t orin_display_smmu_map(unsigned slot, const uint64_t *pages, 
         }
         dmaCleanPoC(st.dispInstVirt, kDispInstMemBytes);
         st.scanoutSlots[slot] = {pages[0], sizeBytes, ctxHandle, instOff, true};
+        if (stage2FlushMode() == 2U) {
+            stage2FlushSlotPagesCpu(st, slot);
+        }
         return iova;
     }
 
