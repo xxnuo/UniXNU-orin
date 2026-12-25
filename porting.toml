@@ -4,43 +4,40 @@ schema_version = 1
 name = "orin"
 soc = "tegra234"
 os_profile = "macos-27.3-26C5035r"
-summary = "NVIDIA Jetson AGX Orin 64GB (p3737-0000+p3701-0005, tegra234) targeting macOS 27.3 (26C5035r) with native 16 KiB pages, EL2-to-EL1h handoff, TCU mailbox serial, and fenced p18 NVMe storage."
+summary = "NVIDIA Jetson AGX Orin 64GB (p3737-0000+p3701-0005, tegra234) running macOS 27.3 (26C5035r) with native 16 KiB pages, 60 GiB UMA, bare-metal GA10B Metal GPU, NVMe, USB xHCI, RTL8125B, RTL8852BE Wi-Fi/BT, HDA audio, and NVDEC/NVENC video."
 
 [[area]]
 id = "configuration"
-status = "implemented"
+status = "device-verified"
 components = ["XnuPrelink"]
 paths = ["board.toml", "feeds.toml", "configs/orin_macos_defconfig", "scripts/build-orin-aes-bindings.py", "patches/xnu/series", "patches/xnu-12377/zzz-boot-progress.patch"]
 inputs = [
-  "UniXNU-tegra234-common (tegra234 SoC profile, DTSI, XNU 12377.121.6 patches 0001-0009)",
+  "UniXNU-tegra234-common (tegra234 SoC profile, DTSI, XNU 12377.121.6 patches)",
   "UniXNU profiles/os/macos-27.3-26C5035r (xnu ac9718fb1af618d5ce8678d0dc6e8a58f252216f, kernelcache_sha256 d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9)",
 ]
 configuration = [
   "schema_version = 2, soc = tegra234, os_profile = macos-27.3-26C5035r, arch.page_size = 16384",
   "CONFIG_XNU_ARM64_16K_PAGES=y, CONFIG_XNU_NATIVE_CS_HASH_CACHE=n, CONFIG_XNU_NATIVE_UFS=n, CONFIG_XNU_SOURCE_STORAGE=y",
-  "CONFIG_XNU_EXTRA_CFLAGS includes -DXNU_TEGRA_NVME_STORAGE=1 and -DXNU_CRYPTO_BOOTSTRAP_PRELINKED=1",
-  "CONFIG_XNU_EXTRA_LD_ARCHIVES keeps -Wl,-u,_fipspost_precalc_hmac and force-loads libTegraNvmeStorage.a",
-  "CONFIG_XNU_OWNER_DATA_VOLUME_UUID=D47A2340-6400-4A78-9E00-0EA710640001",
-  "unique_chip_id = a428214f47572b52 (sha256('1422624327649')[:16])",
+  "Full -O2 XNU optimization, native-rodata-segment, 0-trap umulh timebase-user=1, and 12 kernel archives (storage, board services, nvidia-gpu, video, audio, usb, wifi, legacy-display)",
+  "4 verified 26C5035r signed-text fixups (IOMFBDisplay 8-bit BGRA, AirPlay clone_update, appstoreagent Data catalog, ATXAppDisplayIdentifiers)",
+  "CONFIG_XNU_OWNER_DATA_VOLUME_UUID=D47A2340-6400-4A78-9E00-0EA710640001, unique_chip_id=a428214f47572b52",
 ]
 procedure = [
   "uv run python /home/xxnuo/projects/UniXNU/unixnu defconfig orin_macos_defconfig -D ../UniXNU-orin --out ../UniXNU-orin/.tmp/out",
   "uv run python /home/xxnuo/projects/UniXNU/unixnu status --json -D ../UniXNU-orin --out ../UniXNU-orin/.tmp/out",
+  "uv run python /home/xxnuo/projects/UniXNU/scripts/porting-record.py check --device ../UniXNU-orin",
 ]
 findings = [
-  "device:patches/xnu/series replaces os:patches/xnu/series solely to drop the SM8550 bsd_init.c:778 XNU_SHENG_PMGR hunk from zzz-boot-progress.patch (all 179 patches apply cleanly on ac9718fb).",
-  "build-xnu-4k-baseline.sh does not forward XNU_SOURCE_STORAGE into KernelConfigTables.cpo_CFLAGS_ADD, so TegraSourceStorage personality is gated on -DXNU_TEGRA_NVME_STORAGE=1 via CONFIG_XNU_EXTRA_CFLAGS.",
-  "Prelinked crypto bootstrap omits source_corecrypto14_* in prng_random.o; patch 0008 gates OSKext.cpp on !XNU_CRYPTO_BOOTSTRAP_PRELINKED and supplies hidden weak defaults for 8 optional weak_import hooks.",
-  "Patch 0009 exports unixnu_kernel_stack_shift (14 on 16 KiB pages, updated via flsll(stack_addr_mask)) for XnuPrelink AMFI _CEElementIterate binding.",
-  "Prelinked mode requires -Wl,-u,_fipspost_precalc_hmac so corecrypto-2023 fipspost_post.o is retained for fileset_segmented.py.",
-  "build-orin-aes-bindings.py replaces UniXNU's iPadOS 17 fallback with 22 verified 26C5035r IOAESAccelerator bindings using split original-targets.S and BTI/B original-stubs.S.",
+  "device:patches/xnu/series drops only the SM8550 bsd_init.c XNU_SHENG_PMGR hunk from zzz-boot-progress.patch.",
+  "build-orin-aes-bindings.py supplies 22 verified 26C5035r IOAESAccelerator bindings using split original-targets.S and BTI/B original-stubs.S.",
+  "Restoring XNU -O2 optimization and enabling 0-trap timebase-user=1 plus validation_disables=0x3ddfc removed debug/trap overhead.",
 ]
-completion = ["defconfig, status --json, dtc, and porting-record check pass with 179 resolved patches; full XNU + prelink built cleanly on ssh tm."]
-limits = ["feeds.toml references local ../UniXNU-tegra234-common until repositories are published."]
-next_action = ["Rebuild Phase 3 kernel + ADT (with data.dbr) after DarwinBoot C4 keep-alive and TegraNvme APPL guard land."]
+completion = ["Full 12-archive XNU + prelink kernel and runtime addon build and boot cleanly on Orin hardware."]
+limits = ["feeds.toml references local ../UniXNU-tegra234-common until SoC source pin is published."]
+next_action = ["Track upstream UniXNU main commits and evaluate further scheduler/VM/Metal optimizations."]
 evidence = [
-  { kind = "source", reference = "board.toml", result = "Format 2 board configuration targeting macos-27.3-26C5035r with 16 KiB pages, embedded RamBlock/VerifiedRoot, vc-text=1, tegra-data-persist=2, and [payload.install] data-reset=1." },
-  { kind = "host", reference = "scripts/build-orin-aes-bindings.py", command = "ssh tm: unixnu build kernel (macos-27.3-26C5035r)", revision = "eaccc02aab261e7149db3a35c0056f7f0653cd56", result = "All 179 patches applied, full 9-archive XNU linked, and XnuPrelink paired 3430 functions / 287 data (0 conflicts, 21/21 native_original_branches_rebound)." },
+  { kind = "source", reference = "board.toml", result = "Format 2 production board configuration for macos-27.3-26C5035r with 12 kernel archives and 4 signed-text fixups." },
+  { kind = "device", reference = "configs/orin_macos_defconfig", command = "BootNext 000E production macOS 27.3 desktop with -O2 kernel", revision = "c607d413180a0dbc6f9ba0a038c2c6eb10612e69", result = "Full 12-archive macOS 27.3 desktop booted cleanly with all subsystems online." },
 ]
 
 [[area]]
@@ -50,59 +47,60 @@ components = ["DarwinBoot"]
 paths = ["board.toml"]
 inputs = [
   "NVIDIA 64-bit EDK2 UEFI (L4T R39.2.1), Boot0001 (Ubuntu NVMe), Boot000E (UniXNU on nvme0n1p17)",
-  "drivers/DarwinBoot branch jetson @ d4b3cca5047d83db271f70af5692232a48ee80bf",
+  "drivers/DarwinBoot branch jetson @ 7514949e61e1cc4341ab9453ca69e95205d7699b",
 ]
 configuration = [
   "payload.loader = payload, payload.timeout = 2, payload.volume = UNIXNU",
   "p17 (unixnu-boot, FAT32 UNIXNU, 1.0 GiB): PARTUUID c4abde0c-893c-4042-9289-3bf619195f8e",
   "p18 (unixnu, 127.0 GiB, LBAs 710434816..976773119): PARTUUID 8a68aa56-2ea2-419a-b4be-a6eb77f737d9",
-  "BootOrder keeps Boot0001 first; BootNext 000E provides zero-risk single-shot return to Ubuntu.",
+  "BootOrder keeps Boot0001 first; BootNext 000E provides single-shot return to Ubuntu.",
 ]
 procedure = [
   "Stage UniXNU.efi, unixnu.toml, DarwinBoot.efi, and payload files on nvme0n1p17.",
   "Run efibootmgr -n 000E && reboot and capture /dev/ttyUSB0 at 115200 8N1.",
 ]
 findings = [
-  "Orin UEFI enters at CurrentEL = 2 (SCTLR_EL2 = 0x30C5183D, HCR_EL2 = 0x88000000); DarwinBoot Entry.S drops EL2 to EL1h with PoC cache cleaning.",
-  "Phase 1 probe passed directly from p17 without touching p10 BOOTAA64.efi, p1 extlinux.conf, or mmcblk0.",
-  "EDK2 PcieDWControllerDxe OnExitBootServices -> UninitializeController disables LTSSM, cuts REFCLK, and asserts BPMP CoreReset/CoreAPBReset on PCIe C4 (0x14160000), causing EL3 SError (esr_el3=0xbe000011) on BAR0 read; DarwinBoot keep-alive closes ExitBootServicesEvent before ExitBootServices.",
+  "Orin UEFI enters at CurrentEL = 2; DarwinBoot Entry.S drops EL2 to EL1h with PoC cache cleaning and disarms UEFI watchdog timer before ExitBootServices.",
+  "DarwinBoot keeps PCIe C4 (NVMe), PCIe C5 (RTL8852BE Wi-Fi), and XHCI alive across ExitBootServices and exports UEFI RTC epoch.",
+  "UEFI GOP reports PixelBltOnly (format=3, base=0x0); DarwinBoot falls back to FDT /chosen/framebuffer (0x1035e00000).",
 ]
-completion = ["EL2-to-EL1 handoff, PSCI reset back to Boot0001, and PCIe C4 keep-alive across ExitBootServices verified on hardware."]
-limits = ["UEFI GOP reports PixelBltOnly (format=3, base=0x0); DarwinBoot falls back to FDT /chosen/framebuffer (0x1035e00000)."]
-next_action = ["Re-verify BootNext Phase 3 payload with DarwinBoot C4 keep-alive after physical reset."]
+completion = ["EL2-to-EL1 handoff, PCIe C4/C5 + XHCI keep-alive, RTC epoch export, watchdog disarm, and PSCI reset verified on hardware."]
+limits = ["UEFI BIOS remains in DeviceTree mode; gpuaddon read limit is 64 MiB."]
+next_action = ["Keep DarwinBoot jetson branch synced with upstream UniXNU/DarwinBoot fixes."]
 evidence = [
-  { kind = "device", reference = "board.toml", command = "efibootmgr -n 000E && reboot (capture /dev/ttyUSB0)", revision = "d4b3cca5047d83db271f70af5692232a48ee80bf", result = "ORIN-PROBE: PASS EL1 MMU-OFF PAC-OK TIMER-OK TCU-OK -> PSCI_RESET; auto-returned to Boot0001." },
+  { kind = "device", reference = "board.toml", command = "efibootmgr -n 000E && reboot with DarwinBoot 7514949", revision = "c607d413180a0dbc6f9ba0a038c2c6eb10612e69", result = "Clean EL2->EL1 handoff with NVMe C4, Wi-Fi C5, XHCI, RTC epoch, and FDT framebuffer preserved." },
 ]
 
 [[area]]
 id = "cpu"
 status = "device-verified"
 components = ["ArmDTPlatform", "ArmCpu"]
-paths = ["dts/orin.dts", "configs/orin_macos_defconfig"]
+paths = ["dts/orin.dts", "configs/orin_macos_defconfig", "package/OrinPlatformMisc.cpp"]
 inputs = [
-  "12x ARM Cortex-A78AE r0p1 (MIDR_EL1 = 0x410fd421), 3 DSU clusters (Aff2=0..2), CNTFRQ_EL0 = 31250000 Hz",
+  "12x ARM Cortex-A78AE r0p1 (MIDR_EL1 = 0x410fd421), 3x4 DSU clusters (Aff2=0..2), CNTFRQ_EL0 = 31250000 Hz",
   "GICv3 GICD 0x0f400000 (0x10000), GICR 0x0f440000 (0x200000, stride 0x20000), PSCI smc",
   "Live ID_AA64ISAR0=0x10100010211120, ID_AA64ISAR1=0x1200031 (APA=3, GPA=1, JSCVT=0, FRINTTS=0), ID_AA64ISAR2=0x0",
 ]
 configuration = [
-  "kernel_args include smp=1, timebase-hz=24000000, acm_fastsim=1, aks=1, aks-data-identity=2",
-  "tegra234 patch 0001 (EL2->EL1 reset), 0002 (QARMA5/3 PAC), 0003 (SHA3/FJCVTZS/FRINTTS), 0005 (MAX_CPU_CLUSTERS=4)",
+  "kernel_args include smp=1, armcpu-self-ipi=1, timebase-hz=24000000, timebase-user=1",
+  "3x4 DT CPU cluster topology, MAXN 3-cluster CPU boost + thermal governor, and umulh 0-trap userspace timebase",
+  "tegra234 patches: EL2->EL1 reset, QARMA5/3 PAC, SHA3/FJCVTZS/FRINTTS emulation, MAX_CPU_CLUSTERS=4, CPU freq/cluster topology",
 ]
 procedure = [
   "Compile dts/orin.dts with dtc -i ../UniXNU-tegra234-common/dts and validate ADT via devicetree.generate().",
+  "Boot 12-core macOS 27.3 desktop via BootNext 000E and verify SMP, clocks, and thermals.",
 ]
 findings = [
   "ArmCpu::mapGic() requires exact 11-byte 'arm,gic-v3' compatible string under /arm-io/intc.",
-  "Live hardware confirmed QARMA5 PAC (APA=3, GPA=1) and absent FEAT_JSCVT/FEAT_FRINTTS/FEAT_SHA3.",
-  "Phase 2A XNU 16 KiB boot proved live EL1 hardware QARMA5 PAC (lr=0x8df22b700bfa93cc, x16=0x718ea2f00bfaaae0) and initialized IONVRAM, AppleImage4 7.0.0, AMFI (Mac17,11), Sandbox, Quarantine, EndpointSecurity, vnguard, 3 trust caches, AppleCredentialManager, and MAC Framework.",
+  "Generalized umulh 0-trap timebase-user=1 and MAXN 3-cluster CPU boost significantly reduced userspace clock_gettime and CPU latency.",
+  "Live EL1 hardware QARMA5 PAC and emulated EL0/EL1 SHA3/FJCVTZS/FRINTTS run cleanly across all 12 cores.",
 ]
-completion = ["All 12 CPU cores (cpu0..cpu11) online with GICv3 timer and IPIs across Boots #3-#45."]
-limits = ["Single-boot verification uses nvidia-gpu=1 and disable-watchdogd=1."]
-next_action = ["Maintain cross-Jetson common SoC patches cleanly."]
+completion = ["All 12 CPU cores (3x4 clusters) online at MAXN clocks with GICv3 timer, self-IPI, and 0-trap userspace timebase."]
+limits = ["hw.cpufamily remains unknown (product-soc-name reports NVIDIA Tegra234 Orin)."]
+next_action = ["Evaluate upstream ArmCpu IRQ/IPI updates and CPU/EMC frequency headroom under heavy GPU load."]
 evidence = [
-  { kind = "device", reference = "dts/orin.dts", command = "ORIN-PROBE Phase 1 telemetry capture", revision = "d4b3cca5047d83db271f70af5692232a48ee80bf", result = "EL1, PAC-OK (APA=3/GPA=1), TIMER-OK, and ID_AA64MMFR0_EL1=0x101125 (TGran16=1) confirmed." },
-  { kind = "device", reference = "configs/orin_macos_defconfig", command = "Phase 2A BootNext 000E (kernel.macho sha256 c1087e4e...)", revision = "eaccc02aab261e7149db3a35c0056f7f0653cd56", result = "MAC Framework, AMFI (Mac17,11), AppleImage4 7.0.0, Sandbox, Quarantine, EndpointSecurity, AppleCredentialManager, and EL1 QARMA5 PAC passed on bare metal." },
-  { kind = "device", reference = "board.toml", command = "Boot #45 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot45.log)", revision = "main", result = "12-core macOS 27.3 desktop ran full 180s window with 0 panics, 0 data aborts, and 0 RAS errors." },
+  { kind = "device", reference = "dts/orin.dts", command = "BootNext 000E 12-core desktop with MAXN boost and 0-trap timebase-user=1", revision = "7d7d7738074714c0e328a6f59fafff33ba408ca2", result = "12x Cortex-A78AE online in 3x4 clusters with MAXN DVFS, armcpu-self-ipi=1, and 0-trap timebase-user=1." },
+  { kind = "device", reference = "board.toml", command = "Boot #45 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot45.log)", revision = "b444e32f493e49b4a3819cfcf23fc698094df457", result = "12-core macOS 27.3 desktop ran full 180s window with 0 panics, 0 data aborts, and 0 RAS errors." },
 ]
 
 [[area]]
@@ -116,22 +114,22 @@ inputs = [
 ]
 configuration = [
   "dts/orin.dts /memory@100000000 = <0x1 0x00000000 0xf 0x00000000> (60 GiB aligned subset)",
-  "owned_memory_floor = 0x100000000, owned_memory_size = 0x180000000 (6 GiB), 64 excluded slots, 64 outside slots, window-auto=0, memory-outside=0",
+  "owned_memory_floor = 0x100000000, owned_memory_size = 0x180000000 (6 GiB owned window) + memory-outside=1 (full 60 GiB outside RAM adoption)",
+  "60 GiB RAM compressor tuning in UniXNU-tegra234-common (ff23fec) + 48 GiB GPU unified memory / 32 GiB Metal heap",
 ]
 procedure = [
-  "Validate single contiguous /memory node and ADT darwinboot-memory-{floor,size,excluded,outside} properties.",
+  "Validate contiguous /memory node, outside-window RAM adoption, and 60 GiB compressor limits on bare metal.",
 ]
 findings = [
-  "framebuffer@10,35e00000 (0x1035e00000 size 0x870000) and vpr-carveout (0x1049800000 size 0x36800000) sit above 0x1000000000.",
-  "At owned_memory_size = 0x400000000 (16 GiB), vm_compressor (16 GiB + 5 GiB CONFIG_FREEZE swap + 2.15 MiB) requested 0x540228000 vs 0x2e8b44000 kernel_map hole at vm_kern.c:3241.",
-  "Lowering owned_memory_size to 0x180000000 (6 GiB) with window-auto=0 cleared kmem_range_init, zone_init, and VM bootstrap done cleanly.",
+  "framebuffer@10,35e00000 (size 0x870000) and vpr-carveout (0x1049800000 size 0x36800000) sit above 0x1000000000.",
+  "Keeping owned_memory_size = 0x180000000 while enabling memory-outside=1 with compressor tuning unlocked full 60 GiB UMA cleanly without kmem_range_init exhaustion.",
 ]
-completion = ["XNU boots cleanly with native 16 KiB page tables over the 6 GiB owned window."]
-limits = ["memory-outside=0 keeps outside bank adoption disabled for initial bring-up."]
-next_action = ["Evaluate outside-window RAM adoption after Phase 3 APFS root mount."]
+completion = ["XNU boots and runs desktop workloads with native 16 KiB page tables and full 60 GiB UMA memory."]
+limits = ["Carveouts above 0x1000000000 remain excluded from macOS system RAM."]
+next_action = ["Audit DRAM/EMC bandwidth sharing and page cache pressure under simultaneous GPU and desktop load."]
 evidence = [
   { kind = "source", reference = "dts/orin.dts", result = "60 GiB contiguous /memory node matches live conv-ram below all high carveouts." },
-  { kind = "device", reference = "board.toml", command = "Phase 2A BootNext 000E (window-auto=0, owned_memory_size=0x180000000)", revision = "a5c1da114570a74c11b4b3fc437442dbcdc041b8", result = "vm_page_bootstrap: 382935 free pages, 10281 wired pages; VM bootstrap done: 105 maps, 232 entries and 60 nodes left." },
+  { kind = "device", reference = "board.toml", command = "BootNext 000E with memory-outside=1 and 60 GiB compressor tuning", revision = "c607d413180a0dbc6f9ba0a038c2c6eb10612e69", result = "Full 60 GiB system RAM and 32/48 GiB unified GPU memory active on macOS 27.3." },
 ]
 
 [[area]]
@@ -141,171 +139,205 @@ components = ["RamBlock", "VerifiedRoot", "SoftwareAES"]
 paths = ["board.toml", "scripts/build-orin-nvme-storage.py", "configs/orin_macos_defconfig"]
 inputs = [
   "WD Blue SN580 500GB NVMe (0004:01:00.0, 15b7:5041, BAR0 0x2428000000..0x2428003fff)",
-  "SMMU-500 smmu_niso0 (0x12000000, iommu-map <0 4 0x13 0x1000>, mask <0> -> single StreamID 0x13)",
-  "Sibling repo UniXNU-tegra234-nvme (libTegraNvmeStorage.a)",
+  "SMMU-500 smmu_niso0 (0x12000000, single StreamID 0x13)",
+  "Sibling repo UniXNU-tegra234-nvme (e40c6d9) + drivers/RamBlock jetson (916b997, kStagePool=32 QD32)",
 ]
 configuration = [
   "userdata p18 LBAs 710434816..976773119 (512B sectors, 127.0 GiB), PARTUUID 8a68aa56-2ea2-419a-b4be-a6eb77f737d9",
   "kernel.embedded_components maps RamBlock and VerifiedRoot to build-orin-nvme-storage.py",
-  "CONFIG_XNU_EXTRA_LD_ARCHIVES force-loads libTegraNvmeStorage.a; kernel_args set native-ufs-root=1 tegra-nvme-smmu-bypass=1 tegra-data-persist=2",
+  "kernel_args set native-ufs-root=1 tegra-nvme-smmu-bypass=1 tegra-data-persist=2; tegra-nvme-queues=1 default",
   "[payload.install] adds data-reset=1 confirmation entry for first initialization of the 100 GiB Data store on p18.",
 ]
 procedure = [
-  "Build libTegraNvmeStorage.a via build-orin-nvme-storage.py and link into XNU kernel.",
+  "Build libTegraNvmeStorage.a via build-orin-nvme-storage.py and verify persistent APFS RW and sequential I/O throughput on silicon.",
 ]
 findings = [
-  "Live Ubuntu DT confirmed PCIe C4 (pcie@14160000) uses single StreamID 0x13 with 0 preserved boot mappings.",
-  "Phase 2A live boot printed: TegraNvme: SMMU-500 0x12000000 sid=0x13 bypass active action=0 IDR0=0x7c013e80 sCR0=0x200001 GFSR=0x0 slot=0 SMR=0x0 S2CR=0x0.",
-  "TegraNvmeController::initController() reading 0x2428000000 triggered async EL3 SError (esr_el3=0xbe000011) because EDK2 PcieDWControllerDxe OnExitBootServices asserts BPMP reset on C4.",
-  "OS (10.625 GiB) + SystemOS (2.312 GiB) + App (0.051 GiB) = 12.988 GiB, leaving ~114 GiB headroom inside p18; userdata-root.img is 17,603,493,888 B (sha256 35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199).",
+  "DarwinBoot C4 keep-alive prevented EDK2 ExitBootServices reset SError on BAR0.",
+  "Raising RamBlock kStagePool 16->32 and hardening TegraNvme small-DMA / exclusive publishWindows achieved 0 EIO and 2089 MB/s sequential write.",
 ]
-completion = ["Phase 2A NVMe Identify + GPT fence pass; Phase 3 SHNGROOT + VerifiedRoot APFS root mount passes."]
-limits = ["p18 is owned by macOS APFS Data; never mount or modify it from Linux."]
-next_action = ["Maintain persistent APFS Data volume across future updates."]
+completion = ["Persistent 100 GiB APFS Data and verified OS/SystemOS/App root mount cleanly with 0 EIO and >2 GB/s seq write."]
+limits = ["p18 is owned by macOS APFS Data; never mount or modify it from Linux. Multi-queue NVMe stays opt-in (default queues=1)."]
+next_action = ["Evaluate multi-queue NVMe stability only if storage I/O becomes a bottleneck."]
 evidence = [
   { kind = "source", reference = "scripts/build-orin-nvme-storage.py", result = "Wrapper delegates RamBlock/VerifiedRoot build to UniXNU-tegra234-nvme." },
-  { kind = "device", reference = "board.toml", command = "Phase 2A BootNext 000E (kernel.macho sha256 c1087e4e...)", revision = "eaccc02aab261e7149db3a35c0056f7f0653cd56", result = "TegraSourceStorage armed orin-autoreset=90 s and SMMU-500 0x12000000 sid=0x13 bypass read cleanly (GFSR=0x0) before C4 BAR0 SError." },
-  { kind = "device", reference = "board.toml", command = "Boot #45 persistent APFS Data RW", revision = "main", result = "disk6 persistent 100 GiB APFS Data (D47A2340-6400-4A78-9E00-0EA710640001) mounted RW and advanced xid 6190 -> 6410." },
+  { kind = "device", reference = "board.toml", command = "Boot #92b persistent APFS Data RW + sequential write benchmark", revision = "c607d413180a0dbc6f9ba0a038c2c6eb10612e69", result = "Persistent APFS Data RW mounted cleanly with 0 EIO and 2089 MB/s sequential write." },
 ]
 
 [[area]]
 id = "display"
 status = "device-verified"
 components = ["GopFramebuffer"]
-paths = ["board.toml", "configs/orin_macos_defconfig", "package/OrinLegacyDisplayProbe.cpp", "scripts/build-gop-legacy-display-27.py"]
-inputs = ["UEFI GOP format=3 PixelBltOnly (1920x1080, ppsl=2048, base=0x0); DT simple-framebuffer at 0x1035e00000 (size 0x870000, stride 8192, x8r8g8b8)."]
+paths = ["board.toml", "configs/orin_macos_defconfig", "package/OrinLegacyDisplayProbe.cpp", "package/OrinDisplayDce.h", "package/OrinDisplayVblank.h", "scripts/build-gop-legacy-display-27.py"]
+inputs = [
+  "UEFI GOP format=3 PixelBltOnly (1920x1080, ppsl=2048, base=0x0); DT simple-framebuffer at 0x1035e00000 (size 0x870000, stride 8192, x8r8g8b8).",
+  "Tegra234 NVDisplay / DCE R5 (experimental Stage2 NVC67E zero-copy flip & NVC67A HW cursor in OrinDisplayVblank.h).",
+]
 configuration = [
-  "Orin-specific display adaptation built via scripts/build-gop-legacy-display-27.py and package/OrinLegacyDisplayProbe.cpp (shared drivers/GopFramebuffer untouched).",
-  "kernel_args enable offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-phase=4 offline-legacy-cpu-present=1 legacy-gop-wc=1 fb-half=2 fb-gpu=0 vsync=60.",
+  "Production defaults: offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-phase=4 offline-legacy-cpu-present=1 legacy-gop-wc=1 fb-half=2 fb-gpu=0 vsync=60 vsync-fixed=1.",
+  "Un-notched rectangular display ADT overrides (artwork-device-subtype=0, partially-occluded-display=0, has-round-cornered-mac-display=0, oled-display=0).",
+  "DCE Stage2 HW VBlank/flip/cursor (orin-hw-vblank/orin-hw-cursor) and fb-gpu=1 remain opt-in pending physical HDMI verification.",
 ]
-procedure = ["Validate 1920x1080 GOP scanout swap and lit pixel output on bare metal via BootNext 000E."]
+procedure = ["Validate 1920x1080 GOP scanout swap and live physical HDMI/DP output via BootNext 000E."]
 findings = [
-  "Live GOP returns PixelBltOnly with base=0x0, while /chosen/framebuffer describes 0x1035e00000 x8r8g8b8.",
-  "Without -noprogress, XNU_TARGET_OS_OSX pe_init.c:362 asserted *delta >= 0 when v_height == 0; -noprogress cleared it cleanly.",
-  "legacy-gop-wc=1 enables write-combine 1920x1080 scanout presentation with 0 verify_swap failures and 0 swap rejections.",
+  "legacy-gop-wc=1 with fb-gpu=0 enables live 1920x1080 write-combine scanout presentation with 0 verify_swap failures and 0 swap rejections.",
+  "fb-gpu=1 (GA10B CE writes to UEFI GOP carveout 0x1035e00000) completes CE semaphores cleanly yet leaves physical HDMI black/frozen even with SYSMEM_NCOH + VOLATILE + L2 flush.",
+  "orin-hw-cursor=1 requires NVC67D_CORE allocation before NVC67A_CURSOR; Stage2 DCE flip/cursor stay opt-in until verified on physical monitor.",
 ]
-completion = ["1920x1080 GOP display scanout verified with live WindowServer Aqua rendering (1,701,578 lit pixels)."]
-limits = ["UEFI BIOS stays in DeviceTree mode; display scanout uses 1920x1080 FDT simple-framebuffer."]
-next_action = ["None required for initial Orin desktop production."]
+completion = ["1920x1080 live desktop display scanout verified on physical monitor with WindowServer Aqua rendering."]
+limits = ["CPU WC scanout copy (fb-gpu=0) and fixed 60 Hz timer vsync incur per-frame copy/sync overhead; true zero-copy DCE flip or GPU scanout is not yet active by default."]
+next_action = ["Root-cause UEFI GOP carveout coherency or bring up NVC67E DCE zero-copy page flip + HW VBlank/cursor to eliminate CPU scanout copies."]
 evidence = [
-  { kind = "device", reference = "package/OrinLegacyDisplayProbe.cpp", command = "Boot #44 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot44.log)", revision = "main", result = "orin-fb: frame 64 (present 97) kind 3: 1701578 lit pixels in (0,8)-(1919,1079); 0 verify_swap failed; 0 swap rejected." },
-  { kind = "device", reference = "package/OrinLegacyDisplayProbe.cpp", command = "Boot #45 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot45.log)", revision = "main", result = "orin-fb: frame 57 (present 58) kind 3: 84 lit pixels in (9,8)-(19,25); 0 verify_swap failed; 0 swap rejected." },
+  { kind = "device", reference = "package/OrinLegacyDisplayProbe.cpp", command = "Boot #44 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot44.log)", revision = "b444e32f493e49b4a3819cfcf23fc698094df457", result = "orin-fb: frame 64 (present 97) kind 3: 1701578 lit pixels in (0,8)-(1919,1079); 0 verify_swap failed; 0 swap rejected." },
+  { kind = "device", reference = "board.toml", command = "Live physical HDMI verification with fb-gpu=0 legacy-gop-wc=1 vsync-fixed=1", revision = "c607d413180a0dbc6f9ba0a038c2c6eb10612e69", result = "Live HDMI desktop display and pointer input operational with fb-gpu=0 guardrail." },
 ]
 
 [[area]]
 id = "input"
-status = "planned"
+status = "device-verified"
 components = []
-paths = ["board.toml"]
-inputs = ["Tegra234 xHCI host (usb@3610000) planned for Phase 4."]
-configuration = ["Not enabled for Phase 2A/3 headless bring-up."]
-procedure = ["Enable xHCI + IOUSBHostHIDDevice in Phase 4."]
-findings = ["No input device required for serial-driven Phase 2A/3 verification."]
-completion = ["USB keyboard/mouse operational in macOS desktop."]
-limits = ["Deferred to Phase 4."]
-next_action = ["Plan Tegra XUSB glue after Phase 3."]
+paths = ["board.toml", "package/OrinUsbXhci.cpp", "package/OrinUsbXhci.h", "scripts/build-orin-usb.py"]
+inputs = [
+  "Tegra234 XUSB xHCI host (usb@3610000) with DarwinBoot XHCI keep-alive handoff and ArmDTPlatform USB power tree.",
+]
+configuration = [
+  "kernel_args enable usb=1 offline-key-events=1; build-orin-usb.py links libOrinUsb.a into XNU.",
+  "Secondary interrupter polling caches RTSOFF and MaxIntrs (b4d4be9).",
+]
+procedure = ["Boot macOS 27.3 desktop with USB keyboard and mouse attached and verify live HID input."]
+findings = [
+  "DarwinBoot XHCI keep-alive and ArmDTPlatform USB power parent (8491e98) allowed USB HID devices to enumerate reliably.",
+  "Caching RTSOFF and MaxIntrs reduced polling MMIO overhead in secondary interrupters.",
+]
+completion = ["USB keyboard and mouse operate live in macOS 27.3 desktop."]
+limits = ["USB HID latency can still degrade when WindowServer/GPU stalls under heavy load."]
+next_action = ["Ensure input event delivery and cursor updates remain decoupled from heavy GPU workloads."]
+evidence = [
+  { kind = "device", reference = "package/OrinUsbXhci.cpp", command = "BootNext 000E macOS 27.3 desktop live USB keyboard/mouse verification", revision = "b4d4be9c7d3252a0bfb621ed38d5e57ee79495c2", result = "USB HID keyboard and mouse enumerate and drive live macOS desktop input." },
+]
 
 [[area]]
 id = "gpu"
 status = "device-verified"
 components = ["NativeMetal"]
-paths = ["board.toml", "scripts/build-orin-nvidia-gpu.py", "configs/orin_macos_defconfig"]
+paths = ["board.toml", "scripts/build-orin-nvidia-gpu.py", "scripts/build-orin-video.py", "configs/orin_macos_defconfig"]
 inputs = [
-  "Bare-metal Ampere GA10B (0x17b, SM87, 1300.5 MHz via Tegra234 BPMP) via sibling repo UniXNU-nvidia-gpu.",
-  "Userspace NativeMetal jetson-nvidia backend (NativeNvidiaMetal.bundle, AIR -> NIR -> NAK SM87 compiler, zero software fallback).",
+  "Bare-metal Ampere GA10B (0x17b, SM87, 1300.5 MHz via Tegra234 BPMP) via sibling repo UniXNU-nvidia-gpu (5c02aa4).",
+  "Userspace NativeMetal jetson backend (23ecd50, NativeNvidiaMetal.bundle, AIR -> NIR -> NAK SM87 + HMMA Tensor Core compiler, zero software fallback).",
+  "Tegra234 Host1x/NVDEC/NVENC hardware video driver and VideoToolbox bridge via sibling repo UniXNU-tegra234-video (56a4a98).",
 ]
 configuration = [
-  "kernel.archives runs build-orin-nvidia-gpu.py (libNvidiaGpu.a, 12 objects, 0 weak imports); kernel_args pass nvidia-gpu=1 gpu-addon=1.",
-  "Boot chain: BPMP 1300.5 MHz -> GSP RISC-V ACR (WPR1) -> LS-PMU NVRISCV PTCB -> FECS/GPCCS NETC Golden GR Context -> 5-level ver2 GMMU (4x4 KiB trailing RO zero guard pages) -> BAR2 VM (eng_method_buffer + fault_buf).",
-  "NativeNvidiaMetal.bundle uses 4096 B collision-free CB0 (128 tex slots, 8 FB-fetch slots, bounds-clamped UBO/SSBO), +8 KiB shader I-cache prefetch overalloc with exact PREFETCH length, +64 KiB ring guard padding, and NNVHeap protectionOptions SPI.",
+  "kernel.archives runs build-orin-nvidia-gpu.py and build-orin-video.py; kernel_args pass nvidia-gpu=1 gpu-addon=1 orin-video=1 ci-mps=0.",
+  "48 GiB unified GPU memory, 64K big pages, GmmuPtSlabPool, zero-copy streaming import, nonstall-IRQ wait, PMU hardware idle counters, and AGXAccelerator PerformanceStatistics.",
+  "NativeNvidiaMetal.bundle: GR draw batching with lifetime guards, in-band NVC76F L2 sync, 50us 0-trap spin before IRQ wait, 16-SM uint4 compute blit, parallel shader compile, persistent .nmnak shader cache, and SM87 HMMA Tensor Core support.",
 ]
-procedure = ["Build libNvidiaGpu.a + NativeNvidiaMetal.bundle (arm64e 16K pages) on ssh tm, repack gpuaddon/trustcache, verify on Orin silicon via BootNext 000E."]
+procedure = ["Build libNvidiaGpu.a + libTegraVideo.a + NativeNvidiaMetal.bundle (arm64e 16K pages) on ssh tm, repack gpuaddon/trustcache, and verify on Orin silicon."]
 findings = [
-  "Host ASan+UBSan (-Werror) 7/7 tests and NativeMetal Rust 5/5 tests pass; macOS shader gates pass QuartzCore 240/240, SkyLight 33/33, Portrait relightFullsizeInput, and smoke_b29.",
-  "Adding +8 KiB zeroed shader codeBo overalloc, +64 KiB ring guard padding, compute qmd/cb0 suballocation from _uploadBo, and 4x4 KiB trailing RO GMMU guard pages eliminated Boot #43's cli=17 (gcc) invalid-PTE prefetch fault.",
-  "Adding NNVHeap protectionOptions/setProtectionOptions:/responsibleProcess zeroed the final Boot #44 SPI-STUB.",
-  "HalGspRm provides cross-Jetson extensibility for Jetson AGX Thor GB10B (tegra264, PCIe 10de:2b00, SM100/SM120, 6-level ver3 PTE kind [11:8]).",
+  "Zero AIR->NAK fallbacks, 0 MMU faults, 0 SPI-STUB, and hardware PMU utilization reported via AGXAccelerator PerformanceStatistics.",
+  "GR draw batching, fence race fix, and unflushed batch upload/BO/TIC lifetime guards improved 3D stability and reduced per-draw submissions.",
+  "Under full GPU load, desktop UI still experiences severe stutter compared to native macOS due to submit/sync serialization and CPU scanout coupling.",
 ]
-completion = ["Bare-metal GA10B SM87 kernel driver and NativeNvidiaMetal.bundle verified on silicon with 0 panics, 0 MMU faults, 0 timeouts, 0 SPI-STUB, 0 AIR->NAK fallbacks, 8,465+ submits, and 1,701,578 lit pixels."]
-limits = ["Jetson AGX Thor (GB10B) HalGspRm path is unit-tested only pending hardware bring-up."]
-next_action = ["Extend HalGspRm against Linux nova-core and NVIDIA open-gpu-kernel-modules for Thor GB10B."]
+completion = ["Bare-metal GA10B SM87 GPU, NativeMetal Metal frontend, and Tegra234 NVDEC/NVENC bridge verified on silicon."]
+limits = ["ci-mps=0 kept off by default pending visual verification; GPU contention under 100% load degrades WindowServer responsiveness; HalGspRm for Thor GB10B is unit-tested only."]
+next_action = ["Investigate multi-channel/TSG preemption, WindowServer QoS isolation, async submit/present decoupling, and upstream NativeMetal/UniXNU optimizations."]
 evidence = [
-  { kind = "device", reference = "scripts/build-orin-nvidia-gpu.py", command = "Boot #44 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot44.log)", revision = "main", result = "stage1/stage2/stage2b PASS; 0 panics, 0 MMU faults, 0 timeouts, 0 AIR->NAK fallbacks; 1,701,578 lit pixels in (0,8)-(1919,1079); 1,200+ WindowServer submits." },
-  { kind = "device", reference = "scripts/build-orin-nvidia-gpu.py", command = "Boot #45 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot45.log)", revision = "main", result = "stage1/stage2/stage2b PASS; 0 panics, 0 MMU faults, 0 timeouts, 0 SPI-STUB, 0 AIR->NAK fallbacks; useGr=1 ok=1: 289 / ok=0: 0; useGr=0 ok=1: 35 / ok=0: 0; 8,465+ submits across 7 clients; 9/9 desktop daemons alive." },
+  { kind = "device", reference = "scripts/build-orin-nvidia-gpu.py", command = "Boot #45 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot45.log)", revision = "b444e32f493e49b4a3819cfcf23fc698094df457", result = "stage1/stage2/stage2b PASS; 0 panics, 0 MMU faults, 0 timeouts, 0 SPI-STUB, 0 AIR->NAK fallbacks; 8,465+ submits across 7 clients." },
+  { kind = "device", reference = "board.toml", command = "Wave b119 GA10B GR batching + PMU utilization + NVDEC boot", revision = "c607d413180a0dbc6f9ba0a038c2c6eb10612e69", result = "GA10B GR draw batching, AGXAccelerator PMU stats, and Tegra234 video bridge active on macOS 27.3." },
 ]
 
 [[area]]
 id = "network"
-status = "planned"
+status = "device-verified"
 components = []
-paths = ["board.toml"]
-inputs = ["PCIe RTL8125 2.5GbE (0001:01:00.0) and USB networking options."]
-configuration = ["Not enabled in Phase 2A/3."]
-procedure = ["Implement IOEthernetController or USB Ethernet in Phase 4."]
-findings = ["Serial TCU console covers all Phase 2A/3 observability."]
-completion = ["Ethernet interface up in macOS."]
-limits = ["Deferred to Phase 4."]
-next_action = ["Add network driver after Phase 3 root mount."]
+paths = ["board.toml", "package/OrinEthernet.cpp", "package/OrinRtl8125.h", "package/OrinWifiController.cpp", "package/OrinWifiNet.cpp", "package/OrinWifiRtw89Driver.cpp", "package/OrinBluetoothHost.c", "package/OrinBluetoothRtkd.cpp", "scripts/build-orin-wifi.py"]
+inputs = [
+  "PCIe C1 Realtek RTL8125B 2.5GbE (0001:01:00.0, 10ec:8125).",
+  "PCIe C5 Realtek RTL8852BE Wi-Fi 6 (0005:01:00.0, 10ec:b852) + USB Bluetooth 5.2.",
+]
+configuration = [
+  "kernel_args enable ethernet=1 wifi=2; DarwinBoot keeps PCIe C5 alive across ExitBootServices.",
+  "build-orin-board-services.py builds RTL8125B Ethernet; build-orin-wifi.py builds libOrinWifi.a (rtw89) + Bluetooth host/daemon.",
+]
+procedure = ["Boot macOS 27.3 desktop and verify Ethernet link/DHCP and RTL8852BE Wi-Fi 6 / Bluetooth 5.2."]
+findings = [
+  "RTL8125B 2.5GbE and RTL8852BE Wi-Fi 6 + BT 5.2 drivers brought up on bare-metal macOS 27.3.",
+  "DarwinBoot PCIe C5 keep-alive (7514949) prevented EDK2 from powering down RTL8852BE on ExitBootServices.",
+]
+completion = ["Wired 2.5GbE and wireless Wi-Fi 6 / Bluetooth 5.2 operational in macOS 27.3."]
+limits = ["Wi-Fi/BT firmware loaded via Orin-specific runtime packaging."]
+next_action = ["Maintain stability under sustained network + GPU load."]
+evidence = [
+  { kind = "device", reference = "package/OrinEthernet.cpp", command = "BootNext 000E macOS 27.3 full-machine network verification", revision = "72eb36fe689d6b7e2e77ee011503dbe6b8d27764", result = "RTL8125B 2.5GbE and RTL8852BE Wi-Fi 6 / BT 5.2 brought up on macOS 27.3." },
+]
 
 [[area]]
 id = "audio"
-status = "planned"
+status = "device-verified"
 components = []
-paths = ["board.toml"]
-inputs = ["Tegra234 audio / USB audio deferred."]
-configuration = ["Not enabled in Phase 2A/3."]
-procedure = ["Deferred to Phase 4+."]
-findings = ["Not needed for Phase 2A/3 bring-up."]
-completion = ["Audio output working in desktop phase."]
-limits = ["Deferred."]
-next_action = ["Revisit after Phase 4 desktop."]
+paths = ["board.toml", "package/OrinHdaAudio.cpp", "package/OrinHdaAudio.h", "scripts/build-orin-audio.py"]
+inputs = [
+  "Tegra234 HDA HDMI/DP audio controller + userspace AudioServerPlugin HAL.",
+]
+configuration = [
+  "kernel_args enable audio=1 audio-force-pin=1; build-orin-audio.py builds kernel archive and macOS 27.0 arm64e audio HAL.",
+]
+procedure = ["Boot macOS 27.3 desktop and verify HDA audio device publication and DMA playback."]
+findings = [
+  "Fixed HDA DMA coherency and pin selection (audio-force-pin=1) in 72eb36f for clean HDMI/DP audio output.",
+]
+completion = ["macOS audio output operational over Tegra234 HDA."]
+limits = ["Uses forced pin selection for DP/HDMI audio path."]
+next_action = ["Verify zero audio underruns under heavy GPU load."]
+evidence = [
+  { kind = "device", reference = "package/OrinHdaAudio.cpp", command = "BootNext 000E macOS 27.3 HDA audio DMA verification", revision = "72eb36fe689d6b7e2e77ee011503dbe6b8d27764", result = "Tegra234 HDA audio DMA and macOS HAL playback operational." },
+]
 
 [[area]]
 id = "power"
 status = "device-verified"
 components = ["AppleKeyStoreState"]
-paths = ["board.toml"]
-inputs = ["TF-A PSCI smc conduit (SYSTEM_RESET 0x84000009); vmm-present=1 for AMFI without ApplePMGR."]
+paths = ["board.toml", "package/OrinPlatformMisc.cpp", "package/OrinKeyStore.cpp", "package/OrinFairPlayIdentity.cpp"]
+inputs = [
+  "TF-A PSCI smc conduit (SYSTEM_RESET 0x84000009, SYSTEM_OFF 0x84000008); Tegra234 BPMP IVC + PWM3 fan.",
+  "drivers/AppleKeyStoreState @ 2051df32d057e101848fee7ed94020df1ddce129 (macOS 27.3 keybag).",
+]
 configuration = [
-  "[adt.defaults.u32] vmm-present = 1 satisfies payload.py check_native_root() without sheng_pmgr_run().",
-  "kernel_args carry orin-autoreset=90 (owned by TegraSourceStorage) and acm_fastsim=1.",
-  "tegra234 patch 0006 installs PSCI SYSTEM_RESET fallback with 3 s TCU drain wait in kdp_machine_reboot_type() and IOPlatformExpert::haltRestart().",
+  "[adt.defaults.u32] vmm-present = 1, sleep-disabled = 1; kernel_args set aks=1 aks-sls=3 aks-data-identity=2 aks-keybag=1 disable-watchdogd=1.",
+  "BPMP thread safety, MAXN 3-cluster CPU boost, PWM3 fan & thermal governor, BPMP GPU temperature export, deterministic FairPlay identity, and AKS keybag.",
 ]
-procedure = ["Verify unattended panic and 90 s timeout both return Orin cleanly to Boot0001."]
+procedure = ["Verify clean PSCI reboot/shutdown, BPMP thermal/fan telemetry, and AKS keybag on silicon."]
 findings = [
-  "ArmDTPlatform/ArmCpu leave PE_halt_restart NULL, so patch 0006 is required to avoid spinning in halt_all_cpus().",
-  "3 s cntfrq_el0/cntpct_el0 drain wait before smc #0 (0x84000009) eliminated truncated TCU panic output.",
+  "BPMP IVC SYNC->ACK->EST handshake and thread-safety lock (UniXNU-tegra234-common ff23fec) stabilized runtime clock/temp queries.",
+  "Deterministic serial/FairPlay identity and AppleKeyStoreState 2051df32 enabled macOS 27.3 keybag support.",
 ]
-completion = ["Clean PSCI reset on both panic and autoreset timeout on hardware."]
-limits = ["TF-A async EL3 SError halts in EL3 without invoking XNU PSCI reset; runtime sleep/suspend disabled."]
-next_action = ["Verify orin-autoreset=90 timeout return in Phase 3."]
+completion = ["PSCI reboot/poweroff, MAXN DVFS + thermal fan control, GPU temperature telemetry, and AKS keybag verified on hardware."]
+limits = ["Runtime system sleep/suspend remains disabled (sleep-disabled=1)."]
+next_action = ["Verify thermal throttling behavior under sustained 100% GPU + CPU load."]
 evidence = [
-  { kind = "source", reference = "board.toml", result = "vmm-present=1 and orin-autoreset=90 configured alongside tegra234 patch 0006." },
-  { kind = "device", reference = "board.toml", command = "Phase 2A BootNext 000E panic auto-reset", revision = "9ef68e51da32ef4b6bff125a1cef606782430a11", result = "Full panic and backtrace drained over TCU, then PSCI SYSTEM_RESET returned cleanly to Boot0001." },
+  { kind = "device", reference = "package/OrinPlatformMisc.cpp", command = "BootNext 000E BPMP GPU temp, thermal governor, and AKS keybag verification", revision = "9cbe82e492d98515fd46e3a4735390a8ec484f55", result = "BPMP GPU temperature export, MAXN CPU DVFS + PWM3 fan control, PSCI reset/poweroff, and AKS keybag active." },
 ]
 
 [[area]]
 id = "packaging"
 status = "device-verified"
 components = []
-paths = ["board.toml", "proprietary-files.txt", "package/README.md"]
+paths = ["board.toml", "proprietary-files.txt", "package/README.md", "scripts/make-orin-runtime-addon.py", "scripts/pack-orin-gpuaddon.py"]
 inputs = [
   "UniversalMac_27.3_26C5035r_Restore.ipsw cached on ssh tm build host (no blobs committed).",
-  "data.dbr (21,491,872 B, sha256 8297b08324b8a2a2ec970421cf402060ce134c91d292332e8643fb4e69c093d0, UUID D47A2340-6400-4A78-9E00-0EA710640001).",
-  "userdata-root.img (17,603,493,888 B, sha256 35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199, manifest d93a00b589d64b7e0757aa40288aaa927a5364382ec5a0dd08faa3629d9a7d8b).",
+  "data.dbr (21,491,872 B, UUID D47A2340-6400-4A78-9E00-0EA710640001) and userdata-root.img (17,603,493,888 B).",
 ]
 configuration = [
   "[payload] size_mib=256, root_policies={tree}/build/tegra-nvme-storage/root-policies.bin, data_gib=100, trust_components=[StaticTrustCache, Cryptex1,SystemTrustCache, Cryptex1,AppTrustCache].",
-  "[payload.install] adds confirmation entry with confirm_args = [\"data-reset=1\"] for first Data store initialization.",
+  "Runtime addon bundles NativeNvidiaMetal.bundle, Tegra234 video bridge, audio HAL, and Wi-Fi/BT support assets.",
 ]
-procedure = ["Build kernel/vroot/userdata on ssh tm and stage EFI artifacts onto nvme0n1p17."]
+procedure = ["Build kernel/vroot/gpuaddon/trustcache on ssh tm and stage EFI artifacts onto nvme0n1p17."]
 findings = ["Total root DMGs (12.988 GiB) fit comfortably inside 127.0 GiB p18 alongside 100 GiB Data volume; data.dbr matches CONFIG_XNU_OWNER_DATA_VOLUME_UUID."]
-completion = ["Phase 3 EFI bundle (including scratch-data.img and data=True ADT) and userdata-root.img.zst staged and SHA-256 verified."]
-limits = ["No sudo on ssh tm; pre-bound Data UUID matched existing data.dbr seed."]
-next_action = ["Write userdata-root.img.zst to p18 and stage Phase 3 EFI bundle onto p17 once Jetson resets."]
+completion = ["Production EFI bundle, gpuaddon, trustcache, and persistent 100 GiB APFS Data staged and SHA-256 verified."]
+limits = ["Build requires remote macOS host (ssh tm) for Xcode/SDK/IPSW packaging."]
+next_action = ["Keep gpuaddon and trustcache packaging synchronized with NativeMetal and Orin runtime updates."]
 evidence = [
   { kind = "source", reference = "board.toml", result = "Payload, [payload.install], runtime, and userdata p18 geometry configured for macOS 27.3." },
-  { kind = "host", reference = "board.toml", command = "ssh tm: unixnu build userdata / seed-data", revision = "3d76ac5fe25682d57f0b4c866e8695072add523a", result = "userdata-root.img (17,603,493,888 B, sha256 35b1c581...) and data.dbr (21,491,872 B, sha256 8297b083..., UUID D47A2340-6400-4A78-9E00-0EA710640001) generated on ssh tm." },
+  { kind = "host", reference = "scripts/pack-orin-gpuaddon.py", command = "ssh tm: build kernel + NativeNvidiaMetal.bundle + pack-orin-gpuaddon.py", revision = "c607d413180a0dbc6f9ba0a038c2c6eb10612e69", result = "Production kernel.macho, kernel.macho.gpuaddon, and kernel.macho.trustcache packed and SHA-256 verified." },
+  { kind = "device", reference = "board.toml", command = "Stage EFI bundle on nvme0n1p17 (SHA256SUMS 8/8 OK) and boot via BootNext 000E", revision = "c607d413180a0dbc6f9ba0a038c2c6eb10612e69", result = "EFI payload, gpuaddon, trustcache, and persistent p18 APFS Data booted cleanly on Jetson AGX Orin." },
 ]
 
 [[area]]
@@ -314,16 +346,15 @@ status = "device-verified"
 components = []
 paths = ["board.toml"]
 inputs = ["Tegra234 TCU HSP mailbox TX 0x0c168000 / RX 0x03c10000 bridged to /dev/ttyUSB0 (115200 8N1)."]
-configuration = ["kernel_args include -v serial=3 tegra-tcu=1 vc-text=1 (tegra234 patch 0004, TX poll limit 2000000U)."]
+configuration = ["Production kernel_args use serial=2 tegra-tcu=1 (reduced serial I/O overhead while keeping kprintf/panic diagnostics)."]
 procedure = ["Capture /dev/ttyUSB0 during BootNext runs."]
 findings = [
-  "Bidirectional TCU serial output verified during Phase 1 ORIN-PROBE.",
-  "Widening TEGRA_TCU_TX_POLL_LIMIT to 2000000U plus 3 s drain wait in patch 0006 captured full XNU boot and panic backtraces without truncation.",
+  "Switching production default from serial=3 to serial=2 eliminated verbose serial bottleneck while retaining panic backtrace capture.",
+  "3 s TCU drain wait before PSCI reset captures full panic backtraces without truncation.",
 ]
-completion = ["XNU early kprintf/IOLog and panic backtraces captured over /dev/ttyUSB0."]
-limits = ["No hardware JTAG/KDP attached; rely on TCU serial + automatic PSCI reset."]
-next_action = ["Capture Phase 3 root mount and userspace boot logs over /dev/ttyUSB0."]
+completion = ["XNU early kprintf and panic backtraces captured cleanly over /dev/ttyUSB0 without throttling desktop runtime."]
+limits = ["No hardware JTAG/KDP attached; rely on TCU serial and AGXAccelerator PerformanceStatistics."]
+next_action = ["Add lightweight GPU/present frame-time telemetry counters to diagnose GPU full-load stutter."]
 evidence = [
-  { kind = "device", reference = "board.toml", command = "Phase 1 /dev/ttyUSB0 capture", revision = "d4b3cca5047d83db271f70af5692232a48ee80bf", result = "TCU-OK confirmed over /dev/ttyUSB0 at 115200 8N1." },
-  { kind = "device", reference = "board.toml", command = "Phase 2A /dev/ttyUSB0 capture", revision = "9ef68e51da32ef4b6bff125a1cef606782430a11", result = "Full XNU kernel boot log through MAC Framework, AMFI, and SMMU-500 captured cleanly over /dev/ttyUSB0." },
+  { kind = "device", reference = "board.toml", command = "Wave b119 /dev/ttyUSB0 capture with serial=2", revision = "9cbe82e492d98515fd46e3a4735390a8ec484f55", result = "Clean TCU boot logging and runtime diagnostics with serial=2." },
 ]
