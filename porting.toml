@@ -167,28 +167,30 @@ evidence = [
 id = "display"
 status = "device-verified"
 components = ["GopFramebuffer"]
-paths = ["board.toml", "configs/orin_macos_defconfig", "package/OrinLegacyDisplayProbe.cpp", "package/OrinDisplayDce.h", "package/OrinDisplayVblank.h", "scripts/build-gop-legacy-display-27.py"]
+paths = ["board.toml", "configs/orin_macos_defconfig", "package/OrinLegacyDisplayProbe.cpp", "package/OrinDisplayRegs.h", "package/OrinDisplayDce.h", "package/OrinDisplayVblank.h", "tests/test_display_nvdisplay.cpp", "scripts/build-gop-legacy-display-27.py"]
 inputs = [
-  "UEFI GOP format=3 PixelBltOnly (1920x1080, ppsl=2048, base=0x0); DT simple-framebuffer at 0x1035e00000 (size 0x870000, stride 8192, x8r8g8b8).",
-  "Tegra234 NVDisplay / DCE R5 (experimental Stage2 NVC67E zero-copy flip & NVC67A HW cursor in OrinDisplayVblank.h).",
+  "Tegra234 NVDisplay / DCE R5 Stage2 zero-copy NVC67E win0 page flip over SMMU-500 smmu_iso (0x08000000) 4-level 48-bit S1 + MC_SID NVDISPLAYR/R1 override (0x7f -> 0x1).",
+  "UEFI GOP format=3 PixelBltOnly (1920x1080, ppsl=2048, simple-framebuffer 0x1035e00000) kept as fallback if Stage2 is disabled.",
 ]
 configuration = [
-  "Production defaults: offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-phase=4 offline-legacy-cpu-present=1 legacy-gop-wc=1 fb-half=2 fb-gpu=0 vsync=60 vsync-fixed=1.",
-  "Un-notched rectangular display ADT overrides (artwork-device-subtype=0, partially-occluded-display=0, has-round-cornered-mac-display=0, oled-display=0).",
-  "DCE Stage2 HW VBlank/flip/cursor (orin-hw-vblank/orin-hw-cursor) and fb-gpu=1 remain opt-in pending physical HDMI verification.",
+  "Production defaults: orin-hw-vblank=5 orin-disp-flip=1 orin-disp-smmu=1 gop-latch-2stage=0 legacy-gop-wc=1 legacy-gop-coherent=1 fb-diff=1 fb-half=2 fb-gpu=0 vsync=60 vsync-fixed=1.",
+  "Direct 50 ns MMIO NVC67E_GET_LINE VBlank (0 DCE HSP IRQs after boot, trigLine=26) + NVC67E hardware LOADV completion notifier (64 cacheline-isolated slots over smmu_niso0 bypass) + 4-5 us GA10B L2 flush (nvgpu_flush_l2_for_display).",
+  "Un-notched rectangular display ADT overrides (artwork-device-subtype=0, partially-occluded-display=0, has-round-cornered-mac-display=0, oled-display=0); orin-hw-cursor=1 remains opt-in.",
 ]
-procedure = ["Validate 1920x1080 GOP scanout swap and live physical HDMI/DP output via BootNext 000E."]
+procedure = ["Validate live physical HDMI 1920x1080@60Hz zero-copy NVC67E flips, blurred-window dragging (orin_win_bench), and WindowServer stack profiling via BootNext 000E."]
 findings = [
-  "legacy-gop-wc=1 with fb-gpu=0 enables live 1920x1080 write-combine scanout presentation with 0 verify_swap failures and 0 swap rejections.",
-  "fb-gpu=1 (GA10B CE writes to UEFI GOP carveout 0x1035e00000) completes CE semaphores cleanly yet leaves physical HDMI black/frozen even with SYSMEM_NCOH + VOLATILE + L2 flush.",
-  "orin-hw-cursor=1 requires NVC67D_CORE allocation before NVC67A_CURSOR; Stage2 DCE flip/cursor stay opt-in until verified on physical monitor.",
+  "Programming MC_SID NVDISPLAYR/R1 (0x7f -> 0x1) alongside L4T Tegra234 smmu_iso S1 (SMR=0xFF800001, AP=11, sCR0=0x00201806, GR0 TLBIALLNSNH) eliminated display snow/corruption with gfsr=0x0 fsr=0x400.",
+  "Hardware NVC67E LOADV completion notifier (NV_DISP_NOTIFIER__0_STATUS_BEGUN) eliminated window-drag flickering by retiring the previous scanout surface only after ARMED -> ACTIVE promotion.",
+  "Switching VBlank from DCE R5 GET_SCANLINE RPCs (360 IRQs/s) to direct 50 ns MMIO NVC67E_GET_LINE froze hspIrqs at 56 and locked CVDisplayLink to 60.0 fps (avg=16.67ms, >20ms=0).",
+  "Silicon PHASE-PROBE proved UEFI HEAD0 hardware ELV cutoff sits at line ~590 (~8.0 ms before LOADV); combined with NativeMetal WindowServer compositing optimizations, steady-state 900x600 live-blur window drag reached 60.0 fps (avg=16.67ms, >25ms=0, >33ms=0, Stage2 actDt=16.93ms / 59fps, imm=0) and was visually confirmed smooth and artifact-free on physical HDMI.",
+  "fb-gpu=1 remains disabled; orin-disp-vblank-imm defaults to 0 (pure tear-free NON_TEARING).",
 ]
-completion = ["1920x1080 live desktop display scanout verified on physical monitor with WindowServer Aqua rendering."]
-limits = ["CPU WC scanout copy (fb-gpu=0) and fixed 60 Hz timer vsync incur per-frame copy/sync overhead; true zero-copy DCE flip or GPU scanout is not yet active by default."]
-next_action = ["Root-cause UEFI GOP carveout coherency or bring up NVC67E DCE zero-copy page flip + HW VBlank/cursor to eliminate CPU scanout copies."]
+completion = ["Silky 60Hz tear-free, flicker-free zero-copy NVC67E hardware page-flip scanout verified visually on physical HDMI and enabled by default in board.toml."]
+limits = ["UEFI HEAD0 ELV cutoff (~8.0 ms pre-LOADV) requires compositing frames to complete within ~8 ms to hit the next VSync under NON_TEARING; orin-hw-cursor=1 stays opt-in."]
+next_action = ["Optionally verify NVC67A hardware cursor (orin-hw-cursor=1) on physical HDMI and evaluate async kernel GPU-fence handoff for WindowServer finishExternalUpdate."]
 evidence = [
-  { kind = "device", reference = "package/OrinLegacyDisplayProbe.cpp", command = "Boot #44 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot44.log)", revision = "b444e32f493e49b4a3819cfcf23fc698094df457", result = "orin-fb: frame 64 (present 97) kind 3: 1701578 lit pixels in (0,8)-(1919,1079); 0 verify_swap failed; 0 swap rejected." },
-  { kind = "device", reference = "board.toml", command = "Live physical HDMI verification with fb-gpu=0 legacy-gop-wc=1 vsync-fixed=1", revision = "c607d413180a0dbc6f9ba0a038c2c6eb10612e69", result = "Live HDMI desktop display and pointer input operational with fb-gpu=0 guardrail." },
+  { kind = "host", reference = "tests/test_display_nvdisplay.cpp", command = "g++ -std=c++20 -Wall -Wextra -Werror -Ipackage tests/test_display_nvdisplay.cpp && ./test_display_nvdisplay", revision = "b54207933f7868b2a50c6a4827049faa85ffd366", result = "ALL 9 SUITES PASS (including NVC67E LOADV notifier and WinLineVblankPll wrap-around)." },
+  { kind = "device", reference = "package/OrinDisplayVblank.h", command = "BootNext 000E physical HDMI 60Hz drag bench (orin_win_bench + Stage2 ZERO-COPY FLIP #3000)", revision = "b54207933f7868b2a50c6a4827049faa85ffd366", result = "WinDrag(blur 900x600) 60.0 fps (avg=16.67ms, min=12.86ms, max=20.52ms, >25ms=0, >33ms=0); Stage2 ZERO-COPY FLIP #3000 gfsr=0x0 fsr=0x400 flush=5us notif=1 imm=0 actDt=16928us(59fps); user visually confirmed silky smooth 60Hz HDMI with low utilization." },
 ]
 
 [[area]]
@@ -221,27 +223,27 @@ status = "device-verified"
 components = ["NativeMetal"]
 paths = ["board.toml", "scripts/build-orin-nvidia-gpu.py", "scripts/build-orin-video.py", "configs/orin_macos_defconfig"]
 inputs = [
-  "Bare-metal Ampere GA10B (0x17b, SM87, 1300.5 MHz via Tegra234 BPMP) via sibling repo UniXNU-nvidia-gpu (5c02aa4).",
-  "Userspace NativeMetal jetson backend (23ecd50, NativeNvidiaMetal.bundle, AIR -> NIR -> NAK SM87 + HMMA Tensor Core compiler, zero software fallback).",
+  "Bare-metal Ampere GA10B (0x17b, SM87, 1300.5 MHz via Tegra234 BPMP) via sibling repo UniXNU-nvidia-gpu (9e52e0e).",
+  "Userspace NativeMetal jetson backend (4530843, NativeNvidiaMetal.bundle, AIR -> NIR -> NAK SM87 + HMMA Tensor Core compiler, zero software fallback).",
   "Tegra234 Host1x/NVDEC/NVENC hardware video driver and VideoToolbox bridge via sibling repo UniXNU-tegra234-video (56a4a98).",
 ]
 configuration = [
-  "kernel.archives runs build-orin-nvidia-gpu.py and build-orin-video.py; kernel_args pass nvidia-gpu=1 gpu-addon=1 orin-video=1 ci-mps=0.",
-  "48 GiB unified GPU memory, 64K big pages, GmmuPtSlabPool, zero-copy streaming import, nonstall-IRQ wait, PMU hardware idle counters, and AGXAccelerator PerformanceStatistics.",
-  "NativeNvidiaMetal.bundle: GR draw batching with lifetime guards, in-band NVC76F L2 sync, 50us 0-trap spin before IRQ wait, 16-SM uint4 compute blit, parallel shader compile, persistent .nmnak shader cache, and SM87 HMMA Tensor Core support.",
+  "kernel.archives runs build-orin-nvidia-gpu.py and build-orin-video.py; kernel_args pass nvidia-gpu=1 nvgpu-gfxp=1 gpu-addon=1 orin-video=1 ci-mps=0.",
+  "GA10B kernel driver: 48 GiB unified GPU memory, 64K big pages, GmmuPtSlabPool, O(1) BO/map tables, split ioLock, TSG interleave priority, GFXP preemption, per-waiter nonstall IRQ, L2 evict-last, 4-5 us coalesced nvgpu_flush_l2_for_display, PMU hardware idle counters, and AGXAccelerator PerformanceStatistics.",
+  "NativeNvidiaMetal.bundle: cross-pass GR batching with in-band 3D pass barrier (NNV_PASS_BATCH), zero-copy direct framebuffer fetch with in-band barrier (NNV_FBF_DIRECT), single-mip direct pitch sampling + batched GPU CE pitch-to-blocklinear mip packing (NNV_GPU_BL_SHADOW), 128B linear RT alignment, zero-heap-alloc inline PushBuf, 3D state cache, GPU priority, in-band NVC76F GR<->CE sync, 50us 0-trap spin, 16-SM uint4 compute blit, parallel shader compile, persistent .nmnak shader cache, and SM87 HMMA Tensor Core support.",
 ]
-procedure = ["Build libNvidiaGpu.a + libTegraVideo.a + NativeNvidiaMetal.bundle (arm64e 16K pages) on ssh tm, repack gpuaddon/trustcache, and verify on Orin silicon."]
+procedure = ["Build libNvidiaGpu.a + libTegraVideo.a + NativeNvidiaMetal.bundle (arm64e 16K pages) on ssh tm, repack gpuaddon/trustcache, and verify on Orin silicon with orin_metal_bench, orin_win_bench, and WindowServer sampling."]
 findings = [
-  "Zero AIR->NAK fallbacks, 0 MMU faults, 0 SPI-STUB, and hardware PMU utilization reported via AGXAccelerator PerformanceStatistics.",
-  "GR draw batching, fence race fix, and unflushed batch upload/BO/TIC lifetime guards improved 3D stability and reduced per-draw submissions.",
-  "Under full GPU load, desktop UI still experiences severe stutter compared to native macOS due to submit/sync serialization and CPU scanout coupling.",
+  "Zero AIR->NAK fallbacks, 0 MMU faults, 0 GR_INTR/PBDMA errors, 0 SPI-STUB, and hardware PMU utilization reported via AGXAccelerator PerformanceStatistics.",
+  "Eliminating per-pass endEncoding GPFIFO flushes, per-draw 8.3 MiB CE framebuffer-fetch snapshots, synchronous CPU GOB mip packing, per-draw heap PushBuf growth, and 64B/128B RT alignment mismatch cut WindowServer CA::OGL::render CPU samples by 2.72x (253 -> 93), nnv_ffi_submit_gpfifo by 8.4x (59 -> 7), and eliminated main-thread nnv_ffi_wait_sem (7 -> 0) and CPU pack_gob_turing_2d (4 -> 0).",
+  "orin_metal_bench improved to 2472.54 fps (1080p 3D, 0.396 ms avg), 11.35 GiB/s blit BW, and 0.107 ms compute avg with 0 mismatches.",
 ]
-completion = ["Bare-metal GA10B SM87 GPU, NativeMetal Metal frontend, and Tegra234 NVDEC/NVENC bridge verified on silicon."]
-limits = ["ci-mps=0 kept off by default pending visual verification; GPU contention under 100% load degrades WindowServer responsiveness; HalGspRm for Thor GB10B is unit-tested only."]
-next_action = ["Investigate multi-channel/TSG preemption, WindowServer QoS isolation, async submit/present decoupling, and upstream NativeMetal/UniXNU optimizations."]
+completion = ["Bare-metal GA10B SM87 GPU, 60Hz low-overhead NativeMetal WindowServer compositing, and Tegra234 NVDEC/NVENC bridge verified on silicon."]
+limits = ["ci-mps=0 kept off by default pending visual verification; HalGspRm for Thor GB10B is unit-tested only."]
+next_action = ["Evaluate kernel GPU-fence handoff for asynchronous WindowServer finishExternalUpdate and test ci-mps=1 visual correctness."]
 evidence = [
-  { kind = "device", reference = "scripts/build-orin-nvidia-gpu.py", command = "Boot #45 (/home/xxnuo/projects/UniXNU/.tmp/orin-phased-desktop-boot45.log)", revision = "b444e32f493e49b4a3819cfcf23fc698094df457", result = "stage1/stage2/stage2b PASS; 0 panics, 0 MMU faults, 0 timeouts, 0 SPI-STUB, 0 AIR->NAK fallbacks; 8,465+ submits across 7 clients." },
-  { kind = "device", reference = "board.toml", command = "Wave b119 GA10B GR batching + PMU utilization + NVDEC boot", revision = "c607d413180a0dbc6f9ba0a038c2c6eb10612e69", result = "GA10B GR draw batching, AGXAccelerator PMU stats, and Tegra234 video bridge active on macOS 27.3." },
+  { kind = "host", reference = "scripts/build-orin-nvidia-gpu.py", command = "uv run python ../UniXNU-nvidia-gpu/tests/test_gmmu_and_channel.py && cargo test -p pushbuf-nvidia -p native-nvidia-metal-ffi", revision = "9e52e0ef938e401342f04dc40616bb3ebf06ca36", result = "12/12 UniXNU-nvidia-gpu ASan+UBSan host tests and 15/15 NativeMetal Rust FFI tests passed." },
+  { kind = "device", reference = "board.toml", command = "BootNext 000E orin_metal_bench + orin_win_bench + sample WindowServer 3", revision = "4530843d850a3c41aa499e75859bf3b3f198f340", result = "orin_metal_bench PASS (2472.54 fps 1080p 3D, 11.35 GiB/s blit, 0.107 ms compute); WindowServer CA::OGL::render 253 -> 93 samples, submit_gpfifo 59 -> 7, main-thread wait_sem 7 -> 0; live 60Hz blurred-window drag verified smooth on HDMI." },
 ]
 
 [[area]]
