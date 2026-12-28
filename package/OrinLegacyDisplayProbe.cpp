@@ -53,6 +53,35 @@ IOService *orin_active_gop_nub;
 IOService *orin_active_legacy_display;
 volatile uint64_t native_legacy_vsync_events[6];
 volatile unsigned native_legacy_vsync_hz;
+NativeDpuBackendOps gOrinDpuBackendOps = {};
+}
+
+extern "C" void orin_configure_dpu_backend_v2(void *ctx, bool multiLayerActive,
+                                              uint32_t maxLayers, bool hwCursorReady) {
+    __builtin_memset(&gOrinDpuBackendOps, 0, sizeof(gOrinDpuBackendOps));
+    gOrinDpuBackendOps.abiVersion = native_dpu::kBackendAbiVersionV2;
+    gOrinDpuBackendOps.structSize = static_cast<uint32_t>(sizeof(NativeDpuBackendOps));
+    gOrinDpuBackendOps.context    = ctx;
+    uint64_t caps = native_dpu::kCapNoLegacyMdp |
+                    native_dpu::kCapFastFlip |
+                    (hwCursorReady ? native_dpu::kCapHwCursor : 0ULL);
+    if (multiLayerActive && maxLayers >= 2U) {
+        caps |= native_dpu::kCapMultiLayer |
+                native_dpu::kCapDefaultMultiLayer |
+                native_dpu::kCapQseed4 |
+                native_dpu::kCapYuvNv12P010 |
+                native_dpu::kCap10BitL10r |
+                native_dpu::kCapFp16Rgha;
+        gOrinDpuBackendOps.name             = "Tegra234-NVDisplay-MultiLayer";
+        gOrinDpuBackendOps.internalSlotMask = native_dpu::kMaxAllowedSlotMask; // 0x0FFF (12 slots)
+        gOrinDpuBackendOps.defaultMaxLayers = (maxLayers <= native_dpu::kMaxLayers)
+                                                ? maxLayers : native_dpu::kMaxLayers;
+    } else {
+        gOrinDpuBackendOps.name             = "Tegra234-NVDisplay-Win0";
+        gOrinDpuBackendOps.internalSlotMask = native_dpu::kDefaultSlotMask1Layer; // 0x000F
+        gOrinDpuBackendOps.defaultMaxLayers = 1U;
+    }
+    gOrinDpuBackendOps.capabilities = caps;
 }
 static IOService *gpuHandoffPresenter;
 static IOMemoryMap *diagnosticAnchorMapping;
@@ -727,7 +756,7 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, 
         orin_fb_gpu_verify_check();
     }
     if (orin_disp_vblank_mode != 0u && (n == 1u || n == 60u || n == 300u)) {
-        IOLog("orin-disp: runtime xfer#%u presents=%u vsyncEv=(%llu,%llu,%llu,%llu,%llu,%llu)@%uHz hwvb(mode=%u irqs=%llu cb=%llu reg=%u armOn=%u armed=%u flips=%llu noncontig=%llu smmu=%u)\n",
+        IOLog("orin-disp: runtime xfer#%u presents=%u vsyncEv=(%llu,%llu,%llu,%llu,%llu,%llu)@%uHz hwvb(mode=%u irqs=%llu cb=%llu reg=%u armOn=%u armed=%u flips=%llu mlFlips=%llu yuvFlips=%llu layers=%u noncontig=%llu smmu=%u)\n",
               n,
               static_cast<unsigned>(native_legacy_present_count),
               static_cast<unsigned long long>(native_legacy_vsync_events[0]),
@@ -744,6 +773,9 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, 
               static_cast<unsigned>(orin_disp_vblank_arm_on),
               static_cast<unsigned>(orin_disp_vblank_armed_now),
               static_cast<unsigned long long>(orin_disp_stage2_flips),
+              static_cast<unsigned long long>(orin_disp_multilayer_flips),
+              static_cast<unsigned long long>(orin_disp_yuv_flips),
+              static_cast<unsigned>(orin_disp_active_max_layers),
               static_cast<unsigned long long>(orin_disp_stage2_noncontig),
               static_cast<unsigned>(orin_disp_stage2_smmu));
     }
@@ -1057,6 +1089,11 @@ void native_legacy_display_late_probe(void) {
                     if (started && phase == 4u) {
                         orin_active_legacy_display = display;
                         orin_active_gop_nub = nub;
+                        if (orin_disp_drv::gOrinDisp.phase4Diag[0] != '\0') {
+                            display->setProperty("OrinDispPhase4Diag", orin_disp_drv::gOrinDisp.phase4Diag);
+                        }
+                        display->setProperty("OrinDispActiveMaxLayers",
+                                             static_cast<unsigned long long>(orin_disp_active_max_layers), 32);
                         native_legacy_stage = 10u;
                         unsigned gpu = 0, half = 1, wc = 0, unitScale = 0, vsyncHz = 0;
                         PE_parse_boot_argn("fb-gpu", &gpu, sizeof(gpu));
@@ -1080,11 +1117,12 @@ void native_legacy_display_late_probe(void) {
                         }
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);
-                        kprintf("OrinLegacyDisplay: NativeLegacyDisplay published on %ux%u rb=%llu pa=0x%llx fb-half=%u fb-gpu=%u handoff=%u wc=%u scale=%u vsync=%u\n",
+                        kprintf("OrinLegacyDisplay: NativeLegacyDisplay published on %ux%u rb=%llu pa=0x%llx fb-half=%u fb-gpu=%u handoff=%u wc=%u scale=%u vsync=%u layers=%u\n",
                                 static_cast<unsigned>(video.v_width), static_cast<unsigned>(video.v_height),
                                 static_cast<unsigned long long>(video.v_rowBytes),
                                 static_cast<unsigned long long>(video.v_baseAddr),
-                                half, gpu, gpuHandoffPresenter ? 1u : 0u, wc, unitScale, vsyncHz);
+                                half, gpu, gpuHandoffPresenter ? 1u : 0u, wc, unitScale, vsyncHz,
+                                static_cast<unsigned>(orin_disp_active_max_layers));
                         native_legacy_display_checkpoint();
                         return;
                     }

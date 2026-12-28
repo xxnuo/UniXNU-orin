@@ -482,15 +482,20 @@ static constexpr uint32_t kNvClassDispCommon       = 0x0073U;
 static constexpr uint32_t kNvClassRgLineCallback   = 0x0092U;
 static constexpr uint32_t kNvClassDispC670         = 0xC670U;
 static constexpr uint32_t kNvClassCursC67A         = 0xC67AU;
+static constexpr uint32_t kNvClassWinImmC67B       = 0xC67BU;
 static constexpr uint32_t kNvClassCoreC67D         = 0xC67DU;
 static constexpr uint32_t kNvClassWinC67E          = 0xC67EU;
 
-static constexpr uint32_t kCtrlDispGetScanline     = 0x00730104U;
-static constexpr uint32_t kCtrlGpuGetClasslistV2   = 0x00800292U;
-static constexpr uint32_t kCtrlDispGetStaticInfo   = 0x20800A01U;
-static constexpr uint32_t kCtrlDispWriteInstMem    = 0x20800A49U;
-static constexpr uint32_t kCtrlDispSetupRgLineIntr = 0x20800A4DU;
-static constexpr uint32_t kCtrlDispChannelPushbuf  = 0x20800A58U;
+static constexpr uint32_t kCtrlDispGetScanline           = 0x00730104U;
+static constexpr uint32_t kCtrlDispGetValidHeadWinAssign = 0x007302ADU;
+static constexpr uint32_t kCtrlGpuGetClasslistV2         = 0x00800292U;
+static constexpr uint32_t kCtrlDispGetStaticInfo         = 0x20800A01U;
+static constexpr uint32_t kCtrlDispWriteInstMem          = 0x20800A49U;
+static constexpr uint32_t kCtrlDispSetupRgLineIntr       = 0x20800A4DU;
+static constexpr uint32_t kCtrlDispSetImpInitInfo        = 0x20800A54U;
+static constexpr uint32_t kCtrlDispChannelPushbuf        = 0x20800A58U;
+static constexpr uint32_t kCtrlDispGetChannelInfo        = 0xC3700104U;
+static constexpr uint8_t  kNv0073FlexibleWinAssign       = 0xFFU;
 
 // Tegra234 NVDisplay address-space / pushbuffer aperture constants (g_mem_desc_nvoc.h, g_kern_disp_nvoc.h)
 static constexpr uint32_t kAddrSpaceSysmem         = 1U; // ADDR_SYSMEM
@@ -500,6 +505,8 @@ static constexpr uint32_t kPbTargetPhysNvm         = 1U; // PBTARGETAPERTURE::PH
 static constexpr uint32_t kPbSize4Kb               = 0U; // ChannelPBSize::PB_SIZE_4KB
 static constexpr uint32_t kDispChnNumCore          = 0U;
 static constexpr uint32_t kDispChnNumWin0          = 1U; // NV_PDISP_CHN_NUM_WIN(0)
+static constexpr inline uint32_t dispChnNumWin(uint32_t w)    { return 1U + w; }  // NV_PDISP_CHN_NUM_WIN(w)
+static constexpr inline uint32_t dispChnNumWinImm(uint32_t w) { return 33U + w; } // NV_PDISP_CHN_NUM_WINIM(w)
 static constexpr uint32_t kDispChnNumCurs0         = 73U;// NV_PDISP_CHN_NUM_CURS(0)
 
 struct RpcMessageHeader {
@@ -616,6 +623,31 @@ struct Nv0073GetScanlineParams {
 };
 static_assert(sizeof(Nv0073GetScanlineParams) == 20U, "Nv0073GetScanlineParams ABI mismatch");
 
+// NV0073_CTRL_SPECIFIC_GET_VALID_HEAD_WINDOW_ASSIGNMENT_PARAMS (ctrl0073specific.h:3029)
+struct Nv0073GetValidHeadWinAssignParams {
+    uint32_t subDeviceInstance;
+    uint8_t  windowHeadMask[32];
+};
+static_assert(sizeof(Nv0073GetValidHeadWinAssignParams) == 36U, "Nv0073GetValidHeadWinAssignParams ABI mismatch");
+
+// NV2080_CTRL_INTERNAL_DISPLAY_SET_IMP_INIT_INFO_PARAMS (nvimpshared.h:48-93, ctrl2080internal.h:1138)
+struct TegraDramClkInstance {
+    uint32_t dramClkFreqKhz;
+    uint32_t mchubClkKhz;
+    uint32_t mcClkKhz;
+    uint32_t maxIsoBwKbps;
+    uint32_t switchLatencyNs;
+};
+static_assert(sizeof(TegraDramClkInstance) == 20U, "TegraDramClkInstance ABI mismatch");
+
+struct Nv2080DispSetImpInitInfoParams {
+    uint32_t             maxIsoBwKbps;
+    uint32_t             numDramChannels;
+    uint32_t             numDramClkEntries;
+    TegraDramClkInstance dramClkInstance[24];
+};
+static_assert(sizeof(Nv2080DispSetImpInitInfoParams) == 492U, "Nv2080DispSetImpInitInfoParams ABI mismatch");
+
 // Stage 2 DCE RM Display Instance Memory & Channel Pushbuffer RPC parameter structs
 // (exact layouts verified against ctrl2080internal.h & nvos.h)
 struct Nv2080DispWriteInstMemParams {
@@ -662,6 +694,20 @@ struct Nv50VaioChannelPioAllocParams {
     uint64_t pControl;
 };
 static_assert(sizeof(Nv50VaioChannelPioAllocParams) == 16U, "Nv50VaioChannelPioAllocParams ABI mismatch");
+
+// NVC370_CTRL_CMD_GET_CHANNEL_INFO_PARAMS (ctrlc370base.h + ctrlc370chnc.h:295)
+// Routed to DCE R5 Physical RM on hDisplay (NVC670_DISPLAY), where DCE R5 reads
+// NV_PDISP_FE_CHNSTATUS_CORE (0x610630) / NV_PDISP_FE_CHNSTATUS_WIN(i) (0x610664+i*4)
+// safely without touching Tegra234's < 0x30000 CCPLEX CBB firewall.
+struct NvC370GetChannelInfoParams {
+    uint32_t subdeviceIndex;
+    uint32_t channelClass;
+    uint32_t channelInstance;
+    uint8_t  isChannelInDebugMode;
+    uint8_t  pad0[3];
+    uint32_t channelState;
+};
+static_assert(sizeof(NvC370GetChannelInfoParams) == 20U, "NvC370GetChannelInfoParams ABI mismatch");
 
 // ---------------------------------------------------------------------------
 // Tegra234 NVDisplay Instance Memory (DISP_INST_MEM: 64 KiB in CCPLEX DRAM)
@@ -725,11 +771,13 @@ static inline bool dispInstMemBindHash(uint8_t *instMem, uint32_t hClient, uint3
     if (!instMem || instOffsetBytes < kDispObjMemBase || (instOffsetBytes & 31U) != 0U) return false;
     const uint32_t start = dispInstMemHash(hClient, hCtxDma, dispChnNum) & (kDispHashEntries - 1U);
     const uint32_t ctxWord = dispInstMemHashContext(hClient, instOffsetBytes, dispChnNum);
+    constexpr uint32_t kHashKeyMask = 0xFE003FFFU; // [31:25]=dispChnNum, [13:0]=hClient
     for (uint32_t i = 0U; i < kDispHashEntries; ++i) {
         const uint32_t slot = (start + i) & (kDispHashEntries - 1U);
         uint32_t cur[2] = {};
         __builtin_memcpy(cur, instMem + slot * 8U, 8U);
-        if (cur[0] == 0U || cur[0] == hCtxDma) {
+        const bool sameBinding = (cur[0] == hCtxDma) && (((cur[1] ^ ctxWord) & kHashKeyMask) == 0U);
+        if (cur[0] == 0U || sameBinding) {
             cur[0] = hCtxDma;
             cur[1] = ctxWord;
             __builtin_memcpy(instMem + slot * 8U, cur, 8U);
@@ -836,6 +884,61 @@ struct Nvc67ePushbuffer {
         putBytes += 4U;
     }
 
+    void pushN(uint32_t methodByteOff, const uint32_t *values, uint32_t count) {
+        if (!values || count == 0U) return;
+        for (uint32_t i = 0U; i < count; ++i) {
+            push1(methodByteOff + i * 4U, values[i]);
+        }
+    }
+
+    // NVC67B Window Immediate channel: program screen destination (dx, dy) & UPDATE.
+    bool encodeWinImmPointOut(int16_t dx, int16_t dy, bool interlockWithWin,
+                              bool releaseElv = true, bool *wrapped = nullptr) {
+        if (!ensureSpace(4U, wrapped)) return false;
+        const uint32_t xy = static_cast<uint32_t>(static_cast<uint16_t>(dx)) |
+                            (static_cast<uint32_t>(static_cast<uint16_t>(dy)) << 16);
+        const uint32_t upd = (releaseElv ? orin_disp::kWinImmUpdateReleaseElv : 0U) |
+                             (interlockWithWin ? orin_disp::kWinImmUpdateInterlockWin : 0U);
+        push1(orin_disp::kWinImmMethSetPointOut0, xy);
+        push1(orin_disp::kWinImmMethUpdate, upd);
+        return true;
+    }
+
+    // Cleanly disable an unused NVC67E window (EvoFlipC3Common NULL surface path):
+    // zeroes all 6 stereo/planar CTX_DMA_ISO & OFFSET registers so no ghost video remains.
+    // Gates SET_SCAN_DIRECTION (0x33C) and SET_CONTEXT_DMA_TMO_LUT (0x528) on SoC FE_SW caps
+    // so cut-down Orin windows without HV_FLIP or TMO_PRESENT never hit RESERVED_METHOD.
+    bool encodeWindowDisable(uint32_t winInterlockMask = 0U,
+                             uint32_t hNotifCtx = 0U, uint32_t notifOffset16B = 0U,
+                             bool *wrapped = nullptr,
+                             bool supportsHvFlip = false,
+                             bool tmoPresent = false) {
+        if (!ensureSpace(60U, wrapped)) return false;
+        const uint32_t zeros6[6] = {};
+        const uint32_t notifCtrl = hNotifCtx
+            ? (((notifOffset16B & 0xFFU) << kNvDispNotifCtrlOffShift) | kNvDispNotifCtrlModeWrite)
+            : 0U;
+        if (supportsHvFlip) {
+            push1(orin_disp::kWinMethSetScanDir, 0U);
+        }
+        push1(kNvc67eSetCtxDmaSem, 0U);
+        push1(kNvc67eSetSemControl, 0U);
+        push1(kNvc67eSetCtxDmaAcqSem, 0U);
+        push1(kNvc67eSetAcqSemControl, 0U);
+        push1(kNvc67eSetCtxDmaNotif, hNotifCtx);
+        push1(kNvc67eSetNotifControl, notifCtrl);
+        pushN(orin_disp::kWinMethSetCtxDmaIso0, zeros6, 6U);
+        pushN(orin_disp::kWinMethSetOffset0, zeros6, 6U);
+        if (tmoPresent) {
+            push1(kNvc67eSetCtxDmaTmoLut, 0U);
+            push1(orin_disp::kWinMethSetOffsetTmoLut, 0U);
+        }
+        push1(kNvc67eSetInterlockFlags, 0U);
+        push1(kNvc67eSetWinInterlock, winInterlockMask);
+        push1(kNvc67eUpdate, orin_disp::kWinUpdateReleaseElv);
+        return true;
+    }
+
     // Seed win0 ASSY state from UEFI's live ARMED geometry/composition registers
     // (RM_ALLOC(NVC67E_WIN0) zeroes ASSY, so FE rejects non-NULL CTX_DMA_ISO if
     // SET_SIZE / SET_SIZE_IN / SET_SIZE_OUT are 0).
@@ -914,14 +1017,468 @@ struct Nvc67ePushbuffer {
     }
 };
 
+// Phase 4: Complete NVC67E Multi-Layer / YUV (NV12/P010) / Scaled / Alpha Window Encoder
+struct Nvc67eMultiWinConfig {
+    uint32_t winIdx             = 0U;
+    uint32_t hCtxDmaIso         = 0U;
+    bool     isYuv420           = false; // NV12 or P010 dual-plane semi-planar
+    bool     tenBit             = false; // P010 or l10r
+    bool     fullRange          = false;
+    bool     isFp16             = false; // RGhA (ILUT disabled)
+    bool     usePqIlut          = false; // SMPTE ST 2084 PQ HDR10 EOTF ILUT
+    bool     opaqueBlend        = true;  // true=OPAQUE (base/YUV), false=PREMULT_ALPHA (upper UI/cursor)
+    bool     useTaps5           = false; // true=5-tap (>2x downscale), false=2-tap
+    bool     enableScalingCsc   = false; // true when sizeIn != sizeOut & window has CSC0/1 LUTs
+    uint16_t yuvMatrix          = 709U;  // 601, 709, or 2020
+    uint32_t params             = kNvc67eFmtA8R8G8B8; // e.g. kWinParamsNv12 / kWinParamsP010 / kWinFmt*
+    uint32_t surfWidth          = 1920U;
+    uint32_t surfHeight         = 1080U;
+    uint32_t sx                 = 0U;
+    uint32_t sy                 = 0U;
+    uint32_t sw                 = 1920U;
+    uint32_t sh                 = 1080U;
+    uint32_t dw                 = 1920U;
+    uint32_t dh                 = 1080U;
+    uint32_t pitch0Bytes        = 7680U; // RGB stride or Y pitch (64B aligned)
+    uint32_t pitch1Bytes        = 0U;    // UV pitch for NV12/P010 (64B aligned)
+    uint32_t offset0Bytes       = 0U;    // RGB/Y byte offset (256B aligned)
+    uint32_t offset1Bytes       = 0U;    // UV byte offset (256B aligned -> written to ISO(2)/OFFSET(2)!)
+    uint32_t hIlutCtx           = 0U;    // Identity SDR ILUT or PQ EOTF ILUT handle (0 for FP16)
+    uint32_t hNotifCtx          = 0U;
+    uint32_t notifOffset16B     = 0U;
+    uint32_t minPresentInterval = 1U;
+    bool     nonTearing         = true;
+    bool     interlockWithCore  = false;
+    bool     interlockWithImm   = false;
+    uint32_t winInterlockMask   = 0U;
+    // Per-SoC / per-window FE_SW hardware capability gates (nvkms-evo3.c:688, 971, 1012, 1174):
+    bool     supportsHvFlip     = false; // NVC673_IHUB_COMMON_CAPC_SUPPORT_HOR_VER_FLIP
+    bool     csc0Present        = true;  // NVC673_PRECOMP_WIN_PIPE_HDR_CAPA CSC00 & CSC01
+    bool     cscLutsPresent     = true;  // NVC673_PRECOMP_WIN_PIPE_HDR_CAPA CSC0LUT & CSC1LUT
+    bool     csc10Present       = true;  // NVC673_PRECOMP_WIN_PIPE_HDR_CAPA CSC10
+    bool     csc11Present       = true;  // NVC673_PRECOMP_WIN_PIPE_HDR_CAPA CSC11
+    bool     tmoPresent         = false; // NVC673_PRECOMP_WIN_PIPE_HDR_CAPA TMO_PRESENT
+};
+
+static inline bool encodeNvc67eMultiLayerWindow(Nvc67ePushbuffer &pb,
+                                                const Nvc67eMultiWinConfig &c,
+                                                bool *wrapped = nullptr) {
+    using namespace orin_disp;
+    if (!c.hCtxDmaIso || !c.surfWidth || !c.surfHeight || !c.sw || !c.sh || !c.dw || !c.dh ||
+        c.surfWidth > 16384U || c.surfHeight > 16384U ||
+        c.sx + c.sw > c.surfWidth || c.sy + c.sh > c.surfHeight) {
+        return false;
+    }
+    if ((c.pitch0Bytes & 63U) != 0U || c.pitch0Bytes == 0U || (c.pitch0Bytes >> 6) > 0x1FFFU ||
+        (c.offset0Bytes & 0xFFU) != 0U) {
+        return false;
+    }
+    if (c.isYuv420) {
+        if (((c.sx | c.sy | c.sw | c.sh | c.surfWidth | c.surfHeight) & 1U) != 0U ||
+            (c.pitch1Bytes & 63U) != 0U || c.pitch1Bytes == 0U || (c.pitch1Bytes >> 6) > 0x1FFFU ||
+            (c.offset1Bytes & 0xFFU) != 0U) {
+            return false;
+        }
+    }
+    if (!c.isFp16 && c.hIlutCtx == 0U) {
+        return false;
+    }
+    // Worst-case packet with all 4 CSC matrices enabled via push1 pairs is 252 dwords (1008 bytes).
+    if (!pb.ensureSpace(260U, wrapped)) return false;
+
+    const uint32_t mpi = c.nonTearing ? (c.minPresentInterval & 0xFU) : 0U;
+    const uint32_t presentCtrl = mpi | ((c.nonTearing ? 0U : 1U) << 4);
+    const uint32_t notifCtrl = c.hNotifCtx
+        ? (((c.notifOffset16B & 0xFFU) << kNvDispNotifCtrlOffShift) | kNvDispNotifCtrlModeWrite)
+        : 0U;
+
+    // 1. Scan direction (strictly gated on IHUB_COMMON_CAPC_SUPPORT_HOR_VER_FLIP), semaphores & notifier
+    if (c.supportsHvFlip) {
+        pb.push1(kWinMethSetScanDir, 0U);
+    }
+    pb.push1(kNvc67eSetCtxDmaSem, 0U);
+    pb.push1(kNvc67eSetSemControl, 0U);
+    pb.push1(kNvc67eSetCtxDmaAcqSem, 0U);
+    pb.push1(kNvc67eSetAcqSemControl, 0U);
+    pb.push1(kNvc67eSetCtxDmaNotif, c.hNotifCtx);
+    pb.push1(kNvc67eSetNotifControl, notifCtrl);
+    pb.push1(kNvc67eSetPresentControl, presentCtrl);
+
+    // 2. Surface dimensions, pitch layout & format (with SWAP_UV bit 19 for NV12/P010)
+    const uint32_t sizeStorageParams[3] = {
+        (c.surfWidth & 0xFFFFU) | ((c.surfHeight & 0xFFFFU) << 16),
+        0U, // pitch linear
+        c.params,
+    };
+    pb.pushN(kWinMethSetSize, sizeStorageParams, 3U);
+
+    // 3. Planar storage & dual-plane stereo ContextDMA / Offset indexing:
+    //    Plane 0 (RGB or Y): PLANAR_STORAGE(0), CTX_DMA_ISO(0), OFFSET(0)
+    //    Plane 1 (UV):       PLANAR_STORAGE(1), CTX_DMA_ISO(2), OFFSET(2) (eye=0 + (plane=1 << 1) = 2!)
+    const uint32_t planarStor[3] = {
+        (c.pitch0Bytes >> 6) & 0x1FFFU,
+        c.isYuv420 ? ((c.pitch1Bytes >> 6) & 0x1FFFU) : 0U,
+        0U,
+    };
+    const uint32_t isoCtx[6] = {
+        c.hCtxDmaIso,
+        0U,
+        c.isYuv420 ? c.hCtxDmaIso : 0U,
+        0U,
+        0U,
+        0U,
+    };
+    const uint32_t isoOff[6] = {
+        c.offset0Bytes >> 8,
+        0U,
+        c.isYuv420 ? (c.offset1Bytes >> 8) : 0U,
+        0U,
+        0U,
+        0U,
+    };
+    pb.pushN(kWinMethSetPlanarStor0, planarStor, 3U);
+    pb.pushN(kWinMethSetCtxDmaIso0, isoCtx, 6U);
+    pb.pushN(kWinMethSetOffset0, isoOff, 6U);
+
+    // 4. Source crop & output viewport (screen destination (dx, dy) is on NVC67B winImm!)
+    const uint32_t ptInVal = (c.sx & 0xFFFFU) | ((c.sy & 0xFFFFU) << 16);
+    const uint32_t ptInBoth[2] = {ptInVal, ptInVal};
+    pb.pushN(kWinMethSetPointIn0, ptInBoth, 2U);
+    pb.push1(kWinMethSetSizeIn, (c.sw & 0xFFFFU) | ((c.sh & 0xFFFFU) << 16));
+    const uint32_t sizeOutAndScaler[2] = {
+        (c.dw & 0xFFFFU) | ((c.dh & 0xFFFFU) << 16),
+        c.useTaps5 ? kWinScalerTaps5HV : kWinScalerTaps2HV,
+    };
+    pb.pushN(kWinMethSetSizeOut, sizeOutAndScaler, 2U);
+
+    // 5. Precomp FMT 3x4 S5.16 matrix (Identity for RGB, BT.601/709/2020 Limited/Full for YUV)
+    const CscMatrix3x4 &fmt = c.isYuv420
+        ? selectYuvFmtMatrix(c.yuvMatrix, c.tenBit, c.fullRange)
+        : kCscIdentity;
+    pb.pushN(kWinMethSetFmtCoeffC00, fmt.coeff, 12U);
+
+    // 6. Precomp Input LUT (Identity FP16 for SDR, Segmented EotfPQ512 for HDR10 PQ, disabled for FP16)
+    if (c.isFp16) {
+        pb.push1(kWinMethSetCtxDmaIlut, 0U);
+        pb.push1(kWinMethSetOffsetIlut, 0U);
+    } else {
+        const uint32_t ilutWords[3] = {
+            c.usePqIlut ? kIlutCtrlSegmentedPq512 : kLutCtrlDirect10Identity,
+            c.hIlutCtx,
+            0U,
+        };
+        pb.pushN(kWinMethSetIlutControl, ilutWords, 3U);
+    }
+
+    // 7. Precomp TMO LUT & CSC0/CSC1 blocks (strictly gated on PRECOMP_WIN_PIPE_HDR_CAPA presence
+    //    per nvkms-evo3.c:688, 971, 1012, 1174-1192 so cut-down SoC windows never hit RESERVED_METHOD!)
+    if (c.tmoPresent) {
+        pb.push1(kWinMethSetCtxDmaTmoLut, 0U);
+        pb.push1(kWinMethSetOffsetTmoLut, 0U);
+    }
+    if (c.enableScalingCsc && c.csc0Present && c.cscLutsPresent && c.csc10Present && c.csc11Present) {
+        const CscMatrix3x4 &csc00 = (c.isYuv420 && c.yuvMatrix == 2020U)
+            ? kCscRec2020RgbToLms : kCscRec709RgbToLms;
+        pb.push1(kWinMethSetCsc00Control, 1U);
+        pb.pushN(kWinMethSetCsc00Coeff, csc00.coeff, 12U);
+        pb.push1(kWinMethSetCsc0LutCtrl, kWinCscLutEnableInterp);
+        pb.push1(kWinMethSetCsc01Control, 1U);
+        pb.pushN(kWinMethSetCsc01Coeff, kCscLmsToIctcp.coeff, 12U);
+        pb.push1(kWinMethSetCsc10Control, 1U);
+        pb.pushN(kWinMethSetCsc10Coeff, kCscIctcpToLms.coeff, 12U);
+        pb.push1(kWinMethSetCsc1LutCtrl, kWinCscLutEnableInterp);
+        pb.push1(kWinMethSetCsc11Control, 1U);
+        pb.pushN(kWinMethSetCsc11Coeff, kCscLmsToRec709Rgb.coeff, 12U);
+    } else {
+        if (c.csc0Present) {
+            pb.push1(kWinMethSetCsc00Control, 0U);
+            if (c.cscLutsPresent) pb.push1(kWinMethSetCsc0LutCtrl, 0U);
+            pb.push1(kWinMethSetCsc01Control, 0U);
+        }
+        if (c.csc10Present) {
+            pb.push1(kWinMethSetCsc10Control, 0U);
+            if (c.cscLutsPresent) pb.push1(kWinMethSetCsc1LutCtrl, 0U);
+        }
+        if (c.csc11Present) {
+            if (c.isYuv420 && c.yuvMatrix == 2020U) {
+                pb.push1(kWinMethSetCsc11Control, 1U);
+                pb.pushN(kWinMethSetCsc11Coeff, kCscRec2020ToRec709Rgb.coeff, 12U);
+            } else {
+                pb.push1(kWinMethSetCsc11Control, 0U);
+            }
+        }
+    }
+
+    // 8. Composition control: DEPTH = 40 - winIdx*10 (smaller depth = closer to viewer), BYPASS = DISABLE
+    const uint32_t depth = (c.winIdx < 4U) ? (40U - c.winIdx * 10U) : 5U;
+    const uint32_t compWords[3] = {
+        (depth & 0xFFU) << 4,      // COLOR_KEY_SELECT=DISABLE(0), BYPASS=DISABLE(0)
+        c.opaqueBlend ? 0U : 255U, // K1 = 0 for OPAQUE (nvkms-evo3.c:4691), 255 for PREMULT_ALPHA
+        c.opaqueBlend ? kWinCompFactorOpaque : kWinCompFactorPremultAlpha,
+    };
+    pb.pushN(kWinMethSetCompControl, compWords, 3U);
+
+    // 9. Timestamps, interlocks & UPDATE
+    const uint32_t tsZero[2] = {0U, 0U};
+    pb.pushN(kNvc67eSetTimestampLo, tsZero, 2U);
+    pb.push1(kNvc67eSetInterlockFlags, c.interlockWithCore ? kWinInterlockWithCore : 0U);
+    pb.push1(kNvc67eSetWinInterlock, c.winInterlockMask);
+    const uint32_t updVal = kWinUpdateReleaseElv |
+                            (c.interlockWithImm ? kWinUpdateInterlockWinImm : 0U);
+    pb.push1(kNvc67eUpdate, updVal);
+    return true;
+}
+
+// Phase 4 Step 1A: Decoupled NVC67D Core Window Assignment & Usage Bounds Setup.
+// NVDisplay hardware forbids changing WINDOW_SET_CONTROL_OWNER in an update interlocked with
+// any window channel (Error Code 37, nvkms-modeset.c:3787) AND requires OLUT/OCSC0 to remain
+// disabled while win0 is still in COMPOSITION_CONTROL_BYPASS=ENABLE (nvkms-evo3.c:5039-5044).
+// This step snapshots UEFI's live kUdispCoreArmed state (preserving exact SOR/DSI/Head raster
+// timings), strips stale UEFI ContextDMAs, raises HEAD_USAGE_BOUNDS (OLUT_ALLOWED) and
+// WINDOW_USAGE_BOUNDS (ILUT_ALLOWED + overlay formats/scaling) for all windows in activeWinMask,
+// keeps OLUT=0 & OCSC0=0, attaches an optional Core completion notifier, and emits a
+// non-interlocked NVC67D_UPDATE so DCE R5 completes SV1->SV3 cleanly before Step 1B.
+static inline bool encodeNvc67dCoreWindowSetup(Nvc67ePushbuffer &corePb,
+                                               const MmioOps &dispIo,
+                                               uint32_t activeHead,
+                                               uint32_t viewportWidth,
+                                               uint32_t activeWinMask,
+                                               uint32_t hwWinMask,
+                                               const orin_disp::PrecompWinCaps *hwWinCaps,
+                                               uint32_t hNotifCtx = 0U,
+                                               uint32_t notifOff16B = 0U) {
+    using namespace orin_disp;
+    if (!dispIo.read32 || activeHead >= kMaxHeads || activeWinMask == 0U || (activeWinMask & ~0xFFU) != 0U) {
+        return false;
+    }
+    if (!corePb.ensureSpace(768U)) return false;
+
+    // 1. Configure Core completion notifier (NOTIFY_ENABLE bit 12 required on NVC67D!) & SET_CONTROL.
+    const uint32_t notifCtrl = hNotifCtx
+        ? (kCoreNotifCtrlNotifyEnable | ((notifOff16B & 0xFFU) << kCoreNotifCtrlOffShift) | kCoreNotifCtrlModeWrite)
+        : 0U;
+    corePb.push1(kCoreMethSetCtxDmaNotif, hNotifCtx);
+    corePb.push1(kCoreMethSetNotifControl, notifCtrl);
+    const uint32_t armCtrl = dispIo.read32(dispIo.ctx, kUdispCoreArmed + kCoreMethSetControl);
+    if (armCtrl != 0U && armCtrl != 0xFFFFFFFFU) {
+        corePb.push1(kCoreMethSetControl, armCtrl);
+    }
+
+    // 2. Replay non-zero SOR_SET_* (0x0300..0x03EC) and DSI_SET_* (0x0500..0x056C) verbatim from ARMED.
+    for (uint32_t s = 0U; s < 8U; ++s) {
+        for (uint32_t sub = 0U; sub <= 0x0CU; sub += 4U) {
+            const uint32_t off = coreSorBase(s) + sub;
+            const uint32_t v = dispIo.read32(dispIo.ctx, kUdispCoreArmed + off);
+            if (v != 0U && v != 0xFFFFFFFFU) corePb.push1(off, v);
+        }
+    }
+    for (uint32_t d = 0U; d < 4U; ++d) {
+        for (uint32_t sub = 0U; sub <= 0x0CU; sub += 4U) {
+            const uint32_t off = coreDsiBase(d) + sub;
+            const uint32_t v = dispIo.read32(dispIo.ctx, kUdispCoreArmed + off);
+            if (v != 0U && v != 0xFFFFFFFFU) corePb.push1(off, v);
+        }
+    }
+
+    // 3. Replay non-zero valid per-head methods across heads 0..3, sanitizing unbound ContextDMAs.
+    //    Keep OCSC0=0 and OLUT=0 here so win0's active BYPASS=ENABLE scanout remains 100% valid!
+    for (uint32_t h = 0U; h < kMaxHeads; ++h) {
+        const uint32_t hBase = coreHeadBase(h);
+        for (uint32_t sub = 0U; sub <= 0x36CU; sub += 4U) {
+            if (!isValidNvc67dHeadSubOffset(sub)) continue;
+            if (isSanitizedZeroNvc67dHeadSubOffset(sub)) continue;
+            uint32_t v = dispIo.read32(dispIo.ctx, kUdispCoreArmed + hBase + sub);
+            if (v == 0U || v == 0xFFFFFFFFU) continue;
+            if (sub == kCoreHeadCtrlCursorOff) {
+                v &= ~(1U << 31);
+                if (v == 0U) continue;
+            }
+            corePb.push1(hBase + sub, v);
+        }
+    }
+
+    // 4. Raise HEAD_USAGE_BOUNDS on activeHead to allow OLUT in Step 1B, keeping OLUT/OCSC0 disabled for now.
+    const uint32_t ahBase = coreHeadBase(activeHead);
+    uint32_t headUsage = dispIo.read32(dispIo.ctx, kUdispCoreArmed + ahBase + kCoreHeadUsageBoundsOff);
+    if (headUsage == 0xFFFFFFFFU) headUsage = 0U;
+    headUsage |= kCoreHeadUsageOlutAllowed;
+    corePb.push1(ahBase + kCoreHeadUsageBoundsOff, headUsage);
+    corePb.push1(ahBase + kCoreHeadOcsc0ControlOff, 0U);
+    corePb.push1(ahBase + kCoreHeadOlutControlOff, 0U);
+    corePb.push1(ahBase + kCoreHeadCtxDmaOlutOff, 0U);
+    corePb.push1(ahBase + kCoreHeadOffsetOlutOff, 0U);
+
+    // 5. Configure window ownership & format/scaling/ILUT usage bounds for all existing HW windows.
+    //    CRITICAL:
+    //      - RM_ALLOC(NVC67D) zeroes ASSY where 0 == OWNER_HEAD0, so unused windows MUST be set to OWNER_NONE (0xF).
+    //      - Never steal or clobber a window currently owned in ARMED by a different head (Hardware Rule #1).
+    const uint32_t effWinMask = ((hwWinMask != 0U && hwWinMask != 0xFFFFFFFFU) ? (hwWinMask & 0xFFU) : 0x3FU) | activeWinMask;
+    for (uint32_t w = 0U; w < kMaxHwWindows; ++w) {
+        if (((effWinMask >> w) & 1U) == 0U) continue;
+        const uint32_t armOwnerRaw = dispIo.read32(dispIo.ctx, kUdispCoreArmed + coreWinSetControl(w));
+        const uint32_t armOwner = (armOwnerRaw == 0xFFFFFFFFU) ? kCoreWinOwnerNone : (armOwnerRaw & kCoreWinOwnerMask);
+        if (((activeWinMask >> w) & 1U) != 0U) {
+            if (armOwner != kCoreWinOwnerNone && armOwner != activeHead) {
+                return false;
+            }
+            const PrecompWinCaps defCap = {true, true, true, true, true, true, false, 4U, 4U, 4096U, 4096U};
+            const PrecompWinCaps &wc = hwWinCaps ? hwWinCaps[w] : defCap;
+            const bool allow4xH = wc.scalerPresent && (wc.maxHDownscale >= 4U);
+            const bool allow4xV = wc.scalerPresent && (wc.maxVDownscale >= 4U);
+            const uint32_t maxH = allow4xH ? 4096U : 2048U;
+            const uint32_t maxV = allow4xV ? 4096U : 2048U;
+            const bool useTaps5 = wc.scalerPresent && (wc.maxPixels5Tap >= viewportWidth) && (allow4xH || allow4xV);
+            const uint32_t tapCap = useTaps5 ? wc.maxPixels5Tap : wc.maxPixels2Tap;
+            uint32_t maxPixels = computeMaxPixelsFetchedPerLine(viewportWidth, maxH, tapCap);
+            const uint32_t armUsage = dispIo.read32(dispIo.ctx, kUdispCoreArmed + coreWinSetUsageBounds(w));
+            if (armUsage != 0xFFFFFFFFU && (armUsage & kCoreWinUsageMaxPixelsMask) > maxPixels) {
+                maxPixels = armUsage & kCoreWinUsageMaxPixelsMask;
+            }
+            const uint32_t usageBounds = (maxPixels & kCoreWinUsageMaxPixelsMask) |
+                                         kCoreWinUsageIlutAllowed |
+                                         (useTaps5 ? kCoreWinUsageTaps5 : kCoreWinUsageTaps2) |
+                                         (wc.scalerPresent ? kCoreWinUsageUpscaling : 0U);
+            corePb.push1(coreWinSetControl(w), activeHead & kCoreWinOwnerMask);
+            corePb.push1(coreWinSetFmtBounds(w), kCoreWinFmtBoundsOverlay);
+            corePb.push1(coreWinSetRotFmtBounds(w), 0U);
+            corePb.push1(coreWinSetMaxInputScale(w), (maxV << 16) | maxH);
+            corePb.push1(coreWinSetUsageBounds(w), usageBounds);
+        } else if (armOwner != kCoreWinOwnerNone && armOwner != activeHead) {
+            // Preserve active window owned by another head verbatim.
+            corePb.push1(coreWinSetControl(w), armOwner);
+            corePb.push1(coreWinSetFmtBounds(w), dispIo.read32(dispIo.ctx, kUdispCoreArmed + coreWinSetFmtBounds(w)));
+            corePb.push1(coreWinSetRotFmtBounds(w), dispIo.read32(dispIo.ctx, kUdispCoreArmed + coreWinSetRotFmtBounds(w)));
+            corePb.push1(coreWinSetMaxInputScale(w), dispIo.read32(dispIo.ctx, kUdispCoreArmed + coreWinSetMaxInputScale(w)));
+            corePb.push1(coreWinSetUsageBounds(w), dispIo.read32(dispIo.ctx, kUdispCoreArmed + coreWinSetUsageBounds(w)));
+        } else {
+            corePb.push1(coreWinSetControl(w), kCoreWinOwnerNone);
+            corePb.push1(coreWinSetFmtBounds(w), 0U);
+            corePb.push1(coreWinSetRotFmtBounds(w), 0U);
+            corePb.push1(coreWinSetMaxInputScale(w), 0U);
+            corePb.push1(coreWinSetUsageBounds(w), 0U);
+        }
+    }
+
+    // 6. Non-interlocked Core UPDATE (windowInterlockMask MUST be 0 when changing window owners!).
+    corePb.push1(kCoreMethSetInterlockFlags, 0U);
+    corePb.push1(kCoreMethSetWinInterlock, 0U);
+    corePb.push1(kCoreMethUpdate, 1U);
+    return true;
+}
+
+// Phase 4 Step 1B: Atomic Postcomp Identity OLUT Activation (interlocked with win0 BYPASS=DISABLE + ILUT).
+// Runs strictly AFTER Step 1A has latched window ownership & usage bounds into Core ARMED/ACTIVE,
+// so zero window-owner changes occur here (no Error Code 37 and no Supervisor interrupt!).
+// CRITICAL TEGRA234 SILICON NOTE:
+//   On Tegra234 Orin (T234D NVDisplay v04_02), NVC673_POSTCOMP_HEAD_HDR_CAPA_OCSC0_PRESENT == 0
+//   (the Postcomp OCSC0 3x4 multiplier block is synthesized out), so writing
+//   HEAD_SET_OCSC0COEFFICIENT_C00..C23 (0x2244..0x2270) triggers FE_EXCEPT_REASON_RESERVED_METHOD
+//   and freezes the shared FE Stage-1/Stage-2 backbone! We match EvoSetOutputLutC5 with
+//   disableOcsc0=TRUE (nvkms-evo3.c:5139-5165): keep OCSC0CONTROL=0 (no 0x2244..0x2270 writes)
+//   and enable linear interpolation on DIRECT10 Identity OLUT (kLutCtrlDirect10IdentityInterp).
+//   Also clears Core completion notifier per HW Bug 1945716 (nvkms-evo3.c:2756).
+static inline bool encodeNvc67dCorePostcompOlut(Nvc67ePushbuffer &corePb,
+                                                const MmioOps &dispIo,
+                                                uint32_t activeHead,
+                                                uint32_t hOlutCtx,
+                                                uint32_t coreWinInterlockMask,
+                                                uint32_t desktopBgArgb = 0xFF000000U) {
+    using namespace orin_disp;
+    if (!dispIo.read32 || activeHead >= kMaxHeads || hOlutCtx == 0U) {
+        return false;
+    }
+    if (!corePb.ensureSpace(64U)) return false;
+
+    // 1. Disarm Core notifier (WAR HW Bug 1945716).
+    corePb.push1(kCoreMethSetCtxDmaNotif, 0U);
+    corePb.push1(kCoreMethSetNotifControl, 0U);
+
+    // 2. Program activeHead desktop color, full-range clamp & interpolated DIRECT10 Identity OLUT (OCSC0 disabled).
+    const uint32_t ahBase = coreHeadBase(activeHead);
+    const uint32_t r16 = ((desktopBgArgb >> 16) & 0xFFU) * 257U;
+    const uint32_t g16 = ((desktopBgArgb >> 8) & 0xFFU) * 257U;
+    const uint32_t b16 = (desktopBgArgb & 0xFFU) * 257U;
+    corePb.push1(ahBase + kCoreHeadDesktopAlphaRed, 0xFFU | (r16 << 16));
+    corePb.push1(ahBase + kCoreHeadDesktopGreenBlue, g16 | (b16 << 16));
+
+    const uint32_t clampGreen = dispIo.read32(dispIo.ctx, kUdispCoreArmed + ahBase + kCoreHeadClampGreenOff);
+    const uint32_t clampRb    = dispIo.read32(dispIo.ctx, kUdispCoreArmed + ahBase + kCoreHeadClampRedBlueOff);
+    if (clampGreen == 0U || clampGreen == 0xFFFFFFFFU) {
+        corePb.push1(ahBase + kCoreHeadClampGreenOff, (0xFFFU << 16));
+    }
+    if (clampRb == 0U || clampRb == 0xFFFFFFFFU) {
+        corePb.push1(ahBase + kCoreHeadClampRedBlueOff, (0xFFFU << 16));
+    }
+
+    corePb.push1(ahBase + kCoreHeadOcsc0ControlOff, 0U);
+    corePb.push1(ahBase + kCoreHeadOlutControlOff, kLutCtrlDirect10IdentityInterp);
+    corePb.push1(ahBase + kCoreHeadCtxDmaOlutOff, hOlutCtx);
+    corePb.push1(ahBase + kCoreHeadOffsetOlutOff, 0U);
+    corePb.push1(ahBase + kCoreHeadOlutFpNormScale, kOlutFpNormScaleDefault);
+
+    // 3. Interlock Core postcomp update with win0 precomp flip on the exact same LOADV edge.
+    corePb.push1(kCoreMethSetInterlockFlags, 0U);
+    corePb.push1(kCoreMethSetWinInterlock, coreWinInterlockMask);
+    corePb.push1(kCoreMethUpdate, 1U);
+    return true;
+}
+
+// Combined single-buffer helper (for host unit tests or when window ownership is already active).
+static inline bool encodeNvc67dCoreActivation(Nvc67ePushbuffer &corePb,
+                                              const MmioOps &dispIo,
+                                              uint32_t activeHead,
+                                              uint32_t viewportWidth,
+                                              uint32_t numActiveWins,
+                                              uint32_t hwWinMask,
+                                              const orin_disp::PrecompWinCaps *winCaps,
+                                              uint32_t hOlutCtx,
+                                              uint32_t coreWinInterlockMask,
+                                              uint32_t desktopBgArgb = 0xFF000000U) {
+    using namespace orin_disp;
+    if (!dispIo.read32 || activeHead >= kMaxHeads || numActiveWins == 0U ||
+        numActiveWins > kOverlayWindows || hOlutCtx == 0U) {
+        return false;
+    }
+    const uint32_t activeWinMask = (1U << numActiveWins) - 1U;
+    PrecompWinCaps expandedCaps[kMaxHwWindows] = {};
+    for (uint32_t w = 0U; w < kMaxHwWindows; ++w) {
+        if (winCaps && w < numActiveWins) {
+            expandedCaps[w] = winCaps[w];
+        } else {
+            expandedCaps[w] = {true, true, true, true, true, true, false, 4U, 4U, 4096U, 4096U};
+        }
+    }
+    Nvc67ePushbuffer tmp = corePb;
+    if (!encodeNvc67dCoreWindowSetup(tmp, dispIo, activeHead, viewportWidth,
+                                     activeWinMask, hwWinMask, expandedCaps, 0U, 0U)) {
+        return false;
+    }
+    // Strip the trailing non-interlocked 3-method footer (6 dwords = 24 bytes) before appending Postcomp OLUT.
+    if (tmp.putBytes < corePb.putBytes + 24U) return false;
+    tmp.putBytes -= 24U;
+    if (!encodeNvc67dCorePostcompOlut(tmp, dispIo, activeHead, hOlutCtx, coreWinInterlockMask, desktopBgArgb)) {
+        return false;
+    }
+    corePb = tmp;
+    return true;
+}
+
 struct RpcRgLineIntrEvent {
     uint32_t head;
     uint32_t rgIntr;
 };
 
+struct RpcDisplayModesetEvent {
+    uint8_t  bModesetStart;
+    uint8_t  pad[3];
+    uint32_t minRequiredIsoBandwidthKbps;
+    uint32_t minRequiredFloorBandwidthKbps;
+};
+static_assert(sizeof(RpcDisplayModesetEvent) == 12U, "RpcDisplayModesetEvent ABI mismatch");
+
 static inline uint32_t buildDceRmInitRpc(uint8_t *buf, uint32_t cap,
-                                         bool bInit, uint32_t disppllHz,
-                                         uint32_t sppllAHZ, uint32_t sppllBHz) {
+                                         bool bInit, uint32_t disppllKhz,
+                                         uint32_t sppllAKhz, uint32_t sppllBKhz) {
     const uint32_t total = static_cast<uint32_t>(sizeof(RpcMessageHeader) + sizeof(RpcDceRmInitPayload));
     if (!buf || cap < total) return 0U;
     __builtin_memset(buf, 0, total);
@@ -934,9 +1491,9 @@ static inline uint32_t buildDceRmInitRpc(uint8_t *buf, uint32_t cap,
     hdr->rpcResultPrivate = kRpcResultPending;
     auto *p = reinterpret_cast<RpcDceRmInitPayload *>(buf + sizeof(RpcMessageHeader));
     p->bInit                      = bInit ? 1U : 0U;
-    p->maxDispClkRateDisppll      = disppllHz;
-    p->maxDispClkRateSppllClkouta = sppllAHZ;
-    p->maxHubClkRateSppllClkoutb  = sppllBHz;
+    p->maxDispClkRateDisppll      = disppllKhz;
+    p->maxDispClkRateSppllClkouta = sppllAKhz;
+    p->maxHubClkRateSppllClkoutb  = sppllBKhz;
     return total;
 }
 
@@ -995,6 +1552,15 @@ static inline bool parseRgLineIntrEvent(const uint8_t *buf, uint32_t len, RpcRgL
     RpcMessageHeader hdr = {};
     __builtin_memcpy(&hdr, buf, sizeof(hdr));
     if (hdr.signature != kRpcSignatureValid || hdr.function != kRpcEvtRgLineIntr) return false;
+    __builtin_memcpy(out, buf + sizeof(RpcMessageHeader), sizeof(*out));
+    return true;
+}
+
+static inline bool parseDisplayModesetEvent(const uint8_t *buf, uint32_t len, RpcDisplayModesetEvent *out) {
+    if (!buf || !out || len < sizeof(RpcMessageHeader) + sizeof(RpcDisplayModesetEvent)) return false;
+    RpcMessageHeader hdr = {};
+    __builtin_memcpy(&hdr, buf, sizeof(hdr));
+    if (hdr.signature != kRpcSignatureValid || hdr.function != kRpcEvtDisplayModeset) return false;
     __builtin_memcpy(out, buf + sizeof(RpcMessageHeader), sizeof(*out));
     return true;
 }

@@ -200,10 +200,13 @@ def main():
 
     renames = []
     for base_name, (name, suffix) in abi['names'].items():
-        mangled = f'_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
+        proto = prototypes.get(base_name, '')
+        prefix = '_ZNK' if ') const' in proto else '_ZN'
+        mangled = f'{prefix}25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
         slot = abi['methods'].get(base_name) or int(base_name[len('opaque'):])
         require(discriminator(mangled) == slots[slot][1], f'Reviewed name {name} has wrong diversity for slot {slot}')
-        renames.append(f'#define {base_name} {name}\n')
+        if base_name != name:
+            renames.append(f'#define {base_name} {name}\n')
     leaves = ' '.join(f'LEAF({i})' for i in abi['leaves'])
     macos_constants = (
         '#define NATIVE_LEGACY_MACOS 1\n'
@@ -216,6 +219,12 @@ def main():
         f"kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
     )
     protection_define = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
+    if 'clear_up_swap_queue_gated' in abi['methods'] and 'are_timings_enabled' in abi['methods']:
+        cancel_define = '#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1\n'
+    elif 'cancelSwapsAfterTimeout' in abi['methods']:
+        cancel_define = '#define NATIVE_LEGACY_CANCEL_SWAPS 1\n'
+    else:
+        cancel_define = ''
     header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Generated from {abi_path.name} for macOS 27.3 (26C5035r) IOMobileFramebufferLegacy.
 #pragma once
@@ -228,8 +237,7 @@ static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
 static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
-#define NATIVE_LEGACY_CANCEL_SWAPS 1
-{protection_define}{macos_constants}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{cancel_define}{protection_define}{macos_constants}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -544,11 +552,28 @@ extern "C" void orin_fb_maybe_start_dump(uint64_t litPixels, uint32_t width, uin
 
     nld_src = patch_once(
         nld_src,
+        '''            if(native_legacy_multi_layer_state(updated,completed,background)) {
+                reason=3;
+                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;''',
+        '''            if(native_legacy_multi_layer_state(updated,completed,background)) {
+                reason=3;
+                bool options=true;
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                if(!legacyHwColorEnabled())
+#endif
+                for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;''',
+        'validateSwapMultiLayer options',
+    )
+
+    nld_src = patch_once(
+        nld_src,
         '''                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+                const bool layer0Ok=word(0x268u)==0u && word(0x214u)<=1u &&
+                                    (word(0x258u)&0x7fffffffu)==0u && (bytes[0x22du+8u]&1u)==0u;
                 if(width && height &&
                    native_legacy_rect_in_bounds(srcRect,16384,16384) &&
                    native_legacy_rect_in_bounds(dstRect,width,height) &&
-                   options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+                   options && layer0Ok && word(kRequestDims)==width && word(kRequestDims+4)==height) {
                     reason=4;
                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
                     const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
@@ -573,10 +598,12 @@ extern "C" void orin_fb_maybe_start_dump(uint64_t litPixels, uint32_t width, uin
                 if(!legacyHwColorEnabled())
 #endif
                 for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+                const bool layer0Ok=word(0x268u)==0u && word(0x214u)<=1u &&
+                                    (word(0x258u)&0x7fffffffu)==0u && (bytes[0x22du+8u]&1u)==0u;
                 if(width && height &&
                    native_legacy_rect_in_bounds(srcRect,16384,16384) &&
                    native_legacy_rect_in_bounds(dstRect,width,height) &&
-                   options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+                   options && layer0Ok && word(kRequestDims)==width && word(kRequestDims+4)==height) {
                     reason=4;
                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
                     const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
@@ -751,6 +778,18 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_
 extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
     return memory?memory->getLength():0;
+}
+extern "C" bool native_dpu_query_ubwc_surface(uint64_t,uint32_t *,uint32_t *,uint32_t *,uint32_t *) {
+    return false;
+}
+extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) {
+    return kIOReturnUnsupported;
+}
+extern "C" IOReturn sheng_backlight_set_level(int32_t) {
+    return kIOReturnUnsupported;
+}
+extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) {
+    return kIOReturnUnsupported;
 }
 ''')
     compile_cpp(record, support_cpp, out / 'LegacyDisplaySupport27.o')

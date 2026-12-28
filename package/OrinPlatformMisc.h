@@ -39,8 +39,18 @@ static constexpr uint32_t kTegraCcplexNdivMask = 0x1ffu;
 static constexpr uint32_t kTegraCcplexRefClkMhz = 408u;
 static constexpr uint32_t kTegraCcplexActmonMinRefDelta = 16000u;
 static constexpr int32_t  kOrinCpuBoostMaxTjMc = 75000;      /* no boost write at/above 75 C */
-static constexpr int32_t  kOrinCpuThrottleOnTjMc = 95000;    /* drop to throttle NDIV at/above */
-static constexpr int32_t  kOrinCpuThrottleOffTjMc = 85000;   /* restore at/below */
+static constexpr int32_t  kOrinCpuMidThrottleOnTjMc = 88000; /* intermediate NDIV=44 tier at 88..94 C */
+static constexpr int32_t  kOrinCpuThrottleOnTjMc = 95000;    /* heavy NDIV=29 tier at/above 95 C */
+static constexpr int32_t  kOrinCpuHeavyReleaseTjMc = 90000;  /* step back 29 -> 44 at/below 90 C */
+static constexpr int32_t  kOrinCpuThrottleOffTjMc = 83000;   /* restore full NDIV=57 at/below 83 C */
+static constexpr uint16_t kOrinCpuMidThrottleNdiv = 44u;     /* ~1.71 GHz intermediate tier */
+static constexpr uint16_t kOrinCpuHeavyThrottleNdiv = 29u;   /* ~1.15 GHz emergency tier */
+
+enum OrinCpuThermalTier : uint8_t {
+    kOrinCpuThermalNormal = 0u,
+    kOrinCpuThermalMid    = 1u,
+    kOrinCpuThermalHeavy  = 2u,
+};
 
 // Tegra234 BPMP MRQ IDs & thermal zone IDs (bpmp-abi.h, tegra234-bpmp-thermal.h).
 static constexpr uint32_t kTegraBpmpMrqThermal = 27u;
@@ -60,6 +70,9 @@ static constexpr uint32_t kTegraClkEmc = 31u;                /* TEGRA234_CLK_EMC
 static constexpr uint32_t kTegraEmcDvfsLatencyMaxPairs = 14u;
 /* AGX Orin 64G LPDDR5-6400 x256: BPMP EMC clock tops out at 3199 MHz (data-rate equivalent). */
 static constexpr uint64_t kOrinEmcExpectedMaxHz = 3199000000ULL;
+static constexpr uint32_t kOrinEmcDisplayMinFloorKhz = 1600000u; /* safe 4K@60 ISO minimum floor */
+static constexpr uint32_t kOrinEmcGpuMidFloorKhz     = 2133000u;
+static constexpr uint32_t kOrinEmcGpuHighFloorKhz    = 3199000u;
 static constexpr uint32_t kTegraThermalZoneCpu = 0u;
 static constexpr uint32_t kTegraThermalZoneGpu = 1u;
 static constexpr uint32_t kTegraThermalZoneSoc0 = 5u;
@@ -80,7 +93,10 @@ static constexpr uint32_t kTegraFanPeriodNs = 45334u; /* ~22.058 kHz */
 static constexpr uint64_t kTegraFanDefaultPwmClkHz = 408000000ULL; /* PLLP_OUT0 */
 static constexpr uint8_t  kOrinFanMinPwm = 50u;
 static constexpr uint8_t  kOrinFanFailsafePwm = 100u;
-static constexpr uint32_t kOrinFanPollMs = 5000u;
+static constexpr uint32_t kOrinThermalPollNormalMs = 2000u;
+static constexpr uint32_t kOrinThermalPollHotMs    = 1000u;
+static constexpr int32_t  kOrinThermalPollHotTjMc  = 75000;
+static constexpr uint32_t kOrinFanPollMs = kOrinThermalPollNormalMs;
 
 static inline bool orin_rtc_is_valid_epoch(uint64_t sec) {
     return sec > kOrinRtcMinEpoch && sec < kOrinRtcMaxEpoch;
@@ -157,32 +173,84 @@ static inline bool orin_cpu_should_boost(uint16_t cur_ndiv,
     return true;
 }
 
-// Software thermal back-off NDIV: 3/4 of ndiv_max (2201.6 -> ~1651 MHz), never below ndiv_min.
-static inline uint16_t orin_cpu_throttle_ndiv(uint16_t ndiv_min, uint16_t ndiv_max) {
-    const uint16_t t = static_cast<uint16_t>((static_cast<uint32_t>(ndiv_max) * 3u) / 4u);
-    return (t < ndiv_min) ? ndiv_min : t;
+// Software thermal back-off NDIV helpers:
+//   - kOrinCpuThermalNormal: ndiv_max (57 -> ~2.20 GHz)
+//   - kOrinCpuThermalMid:    NDIV=44 (~1.71 GHz) for 88..94 C
+//   - kOrinCpuThermalHeavy:  NDIV=29 (~1.15 GHz) for >= 95 C
+static inline uint16_t orin_cpu_clamp_ndiv(uint16_t want, uint16_t ndiv_min, uint16_t ndiv_max) {
+    if (want < ndiv_min) return ndiv_min;
+    if (want > ndiv_max) return ndiv_max;
+    return want;
 }
 
-// Throttle hysteresis: enter at >= 95 C, leave at <= 85 C, hold state on invalid reads.
-static inline bool orin_cpu_thermal_throttled(int32_t tj_mc, bool temp_valid, bool prev) {
+static inline uint16_t orin_cpu_throttle_ndiv(uint16_t ndiv_min, uint16_t ndiv_max) {
+    return orin_cpu_clamp_ndiv(kOrinCpuMidThrottleNdiv, ndiv_min, ndiv_max);
+}
+
+static inline OrinCpuThermalTier orin_cpu_thermal_tier_step(int32_t tj_mc,
+                                                            bool temp_valid,
+                                                            OrinCpuThermalTier prev) {
     if (!temp_valid) return prev;
-    if (tj_mc >= kOrinCpuThrottleOnTjMc) return true;
-    if (tj_mc <= kOrinCpuThrottleOffTjMc) return false;
+    if (tj_mc >= kOrinCpuThrottleOnTjMc) return kOrinCpuThermalHeavy;
+    if (tj_mc <= kOrinCpuThrottleOffTjMc) return kOrinCpuThermalNormal;
+    if (prev == kOrinCpuThermalHeavy) {
+        return (tj_mc <= kOrinCpuHeavyReleaseTjMc) ? kOrinCpuThermalMid : kOrinCpuThermalHeavy;
+    }
+    if (tj_mc >= kOrinCpuMidThrottleOnTjMc) return kOrinCpuThermalMid;
     return prev;
 }
 
-// NDIV the 5 s governor should request for one cluster.
+static inline bool orin_cpu_thermal_throttled(int32_t tj_mc, bool temp_valid, bool prev) {
+    const OrinCpuThermalTier prevTier = prev ? kOrinCpuThermalMid : kOrinCpuThermalNormal;
+    return orin_cpu_thermal_tier_step(tj_mc, temp_valid, prevTier) != kOrinCpuThermalNormal;
+}
+
+static inline uint16_t orin_cpu_tier_governor_ndiv(uint16_t base_ndiv,
+                                                   uint16_t ndiv_min,
+                                                   uint16_t ndiv_max,
+                                                   bool boosted,
+                                                   OrinCpuThermalTier tier) {
+    uint16_t want = boosted ? ndiv_max : base_ndiv;
+    if (tier == kOrinCpuThermalHeavy) {
+        const uint16_t cap = orin_cpu_clamp_ndiv(kOrinCpuHeavyThrottleNdiv, ndiv_min, ndiv_max);
+        if (want > cap) want = cap;
+    } else if (tier == kOrinCpuThermalMid) {
+        const uint16_t cap = orin_cpu_clamp_ndiv(kOrinCpuMidThrottleNdiv, ndiv_min, ndiv_max);
+        if (want > cap) want = cap;
+    }
+    return want;
+}
+
 static inline uint16_t orin_cpu_governor_ndiv(uint16_t base_ndiv,
                                               uint16_t ndiv_min,
                                               uint16_t ndiv_max,
                                               bool boosted,
                                               bool throttled) {
-    uint16_t want = boosted ? ndiv_max : base_ndiv;
-    if (throttled) {
-        const uint16_t cap = orin_cpu_throttle_ndiv(ndiv_min, ndiv_max);
-        if (want > cap) want = cap;
+    return orin_cpu_tier_governor_ndiv(
+        base_ndiv, ndiv_min, ndiv_max, boosted,
+        throttled ? kOrinCpuThermalMid : kOrinCpuThermalNormal);
+}
+
+static inline uint32_t orin_thermal_poll_interval_ms(int32_t max_temp_mc, bool temp_valid) {
+    if (!temp_valid || max_temp_mc >= kOrinThermalPollHotTjMc) {
+        return kOrinThermalPollHotMs;
     }
-    return want;
+    return kOrinThermalPollNormalMs;
+}
+
+// Compute effective EMC floor (kHz) respecting the 1600 MHz display/system minimum floor
+// so 4K@60Hz NVDisplay ISO scanout never underflows even when GPU is idle at 306 MHz.
+static inline uint32_t orin_effective_emc_floor_khz(uint32_t gpu_floor_khz,
+                                                    uint32_t sys_min_floor_khz,
+                                                    uint32_t max_floor_khz) {
+    uint32_t floor_khz = (gpu_floor_khz > sys_min_floor_khz) ? gpu_floor_khz : sys_min_floor_khz;
+    if (floor_khz < kOrinEmcDisplayMinFloorKhz) {
+        floor_khz = kOrinEmcDisplayMinFloorKhz;
+    }
+    if (max_floor_khz != 0u && floor_khz > max_floor_khz) {
+        floor_khz = max_floor_khz;
+    }
+    return floor_khz;
 }
 
 // Pick the highest EMC DVFS node (kHz) from MRQ_EMC_DVFS_LATENCY pairs; 0 if none.
@@ -263,6 +331,7 @@ int orin_rtc_read_epoch(uint64_t *out_sec, uint32_t *out_usec);
 int orin_rtc_sync_wall_clock(void);
 void orin_platform_misc_start(void);
 bool orin_get_gpu_temp_mc(int32_t *out_mc);
+int orin_set_gpu_emc_floor_khz(uint32_t floor_khz);
 
 #ifdef __cplusplus
 }

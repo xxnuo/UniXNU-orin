@@ -14,6 +14,7 @@
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -130,13 +131,40 @@ struct CpuGovernor {
     IOMemoryMap *ccplexMap;
     volatile uint8_t *ccplex;
     bool allowBoost;
-    bool throttled;
+    OrinCpuThermalTier thermalTier;
     CpuClusterState cl[kTegraCcplexNumClusters];
+};
+
+enum EmcControlMode : uint8_t {
+    kEmcModeNone       = 0u,
+    kEmcModeBwmgrKhz   = 1u,
+    kEmcModeBwmgrKbps  = 2u,
+    kEmcModeClkSetRate = 3u,
 };
 
 volatile int gStarted = 0;
 int32_t gOrinGpuTempMc = 0;
 int gOrinGpuTempValid = 0;
+
+IOLock *gEmcLock = nullptr;
+tegra_bpmp_t gMiscBpmp = {};
+bool gEmcReady = false;
+bool gEmcAllowControl = true;
+EmcControlMode gEmcMode = kEmcModeNone;
+uint32_t gEmcMaxKhz = static_cast<uint32_t>(kOrinEmcExpectedMaxHz / 1000ULL);
+uint32_t gEmcSysMinFloorKhz = kOrinEmcDisplayMinFloorKhz;
+uint32_t gPendingGpuEmcFloorKhz = 0u;
+uint32_t gAppliedEmcFloorKhz = 0u;
+
+bool miscDebugEnabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned v = 0u;
+        cached = ((PE_parse_boot_argn("orin-misc-debug", &v, sizeof(v)) && v != 0u) ||
+                  (PE_parse_boot_argn("nvidia-gpu-debug", &v, sizeof(v)) && v != 0u)) ? 1 : 0;
+    }
+    return cached == 1;
+}
 
 bool bootArgEnabled(const char *name) {
     unsigned val = 1u;
@@ -308,14 +336,24 @@ void inspectAndBoostCpu(tegra_bpmp_t *bpmp, CpuGovernor *gov, int32_t tjMc, bool
     }
 }
 
-// 5 s governor step: deferred boost once Tj < 75 C, thermal back-off with hysteresis.
+// Adaptive 1s/2s governor step: deferred boost once Tj < 75 C, 3-tier thermal NDIV ladder
+// (NDIV=57 normal, NDIV=44 at 88..94 C, NDIV=29 at >= 95 C, restore <= 83 C).
+const char *cpuThermalTierName(OrinCpuThermalTier tier) {
+    switch (tier) {
+    case kOrinCpuThermalHeavy: return "heavy-throttle";
+    case kOrinCpuThermalMid:   return "mid-throttle";
+    default:                   return "restore";
+    }
+}
+
 void cpuGovernorStep(CpuGovernor *gov, int32_t hotMc, bool valid) {
-    const bool thr = orin_cpu_thermal_throttled(hotMc, valid, gov->throttled);
-    if (thr != gov->throttled) {
-        MISC_LOG("OrinPlatformMisc: cpu thermal %s at %d.%dC\n", thr ? "throttle" : "restore",
+    const OrinCpuThermalTier tier = orin_cpu_thermal_tier_step(hotMc, valid, gov->thermalTier);
+    if (tier != gov->thermalTier) {
+        MISC_LOG("OrinPlatformMisc: cpu thermal %s (tier=%u) at %d.%dC\n",
+                 cpuThermalTierName(tier), static_cast<unsigned>(tier),
                  hotMc / 1000, (hotMc < 0 ? -hotMc : hotMc) % 1000 / 100);
     }
-    gov->throttled = thr;
+    gov->thermalTier = tier;
     for (uint32_t cl = 0u; cl < kTegraCcplexNumClusters; ++cl) {
         CpuClusterState &s = gov->cl[cl];
         if (!s.valid) continue;
@@ -323,7 +361,8 @@ void cpuGovernorStep(CpuGovernor *gov, int32_t hotMc, bool valid) {
             orin_cpu_should_boost(s.baseNdiv, s.ndivMin, s.ndivMax, hotMc, valid)) {
             s.boosted = true;
         }
-        const uint16_t want = orin_cpu_governor_ndiv(s.baseNdiv, s.ndivMin, s.ndivMax, s.boosted, thr);
+        const uint16_t want = orin_cpu_tier_governor_ndiv(
+            s.baseNdiv, s.ndivMin, s.ndivMax, s.boosted, tier);
         if (want == s.lastNdiv) continue;
         writeClusterNdiv(gov->ccplex, cl, want);
         MISC_LOG("OrinPlatformMisc: cpu cl=%u ndiv %u->%u (%uMHz) tj=%d.%dC\n", cl, s.lastNdiv, want,
@@ -364,10 +403,42 @@ int64_t emcRateHz(tegra_bpmp_t *bpmp) {
     return (tegra_bpmp_clk_get_rate(bpmp, kTegraClkEmc, &hz) == 0) ? hz : -1;
 }
 
+int applyEmcFloorKhzLocked(tegra_bpmp_t *bpmp, uint32_t targetKhz, uint64_t *appliedRateHzOut) {
+    if (!bpmp || targetKhz == 0u) return -1;
+    int32_t err = 0;
+    uint64_t rateHz = 0u;
+    int rc = -1;
+
+    if (gEmcMode == kEmcModeBwmgrKhz) {
+        rc = bwmgrCalcAndSetFloor(bpmp, targetKhz, kTegraBwmgrIntUnitKhz, &rateHz, &err);
+        if (rc == 0 && err == 0) {
+            if (appliedRateHzOut) *appliedRateHzOut = rateHz;
+            return 0;
+        }
+    } else if (gEmcMode == kEmcModeBwmgrKbps) {
+        const uint64_t kbps64 = static_cast<uint64_t>(targetKhz) * 32ULL;
+        const uint32_t kbps = (kbps64 > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(kbps64);
+        rc = bwmgrCalcAndSetFloor(bpmp, kbps, kTegraBwmgrIntUnitKbps, &rateHz, &err);
+        if (rc == 0 && err == 0) {
+            if (appliedRateHzOut) *appliedRateHzOut = rateHz;
+            return 0;
+        }
+    } else if (gEmcMode == kEmcModeClkSetRate) {
+        int64_t actual = 0;
+        rc = tegra_bpmp_clk_set_rate(bpmp, kTegraClkEmc, static_cast<int64_t>(targetKhz) * 1000LL, &actual);
+        if (rc == 0) {
+            if (appliedRateHzOut) *appliedRateHzOut = (actual > 0) ? static_cast<uint64_t>(actual) : (static_cast<uint64_t>(targetKhz) * 1000ULL);
+            return 0;
+        }
+    }
+    return (rc != 0) ? rc : ((err != 0) ? err : -1);
+}
+
 // Linux tegra234 path: tegra186-emc probes MRQ_EMC_DVFS_LATENCY for the rate table, and EMC
 // DVFS is owned by BPMP-FW, driven through tegra234_mc_icc_set() -> MRQ_BWMGR_INT CALC_AND_SET.
 void inspectAndBoostEmc(tegra_bpmp_t *bpmp, int32_t tjMc, bool tempValid) {
     const bool allow = bootArgEnabled("emc-boost");
+    gEmcAllowControl = allow;
     const int64_t curHz = emcRateHz(bpmp);
 
     uint64_t maxHz = 0u;
@@ -408,13 +479,13 @@ void inspectAndBoostEmc(tegra_bpmp_t *bpmp, int32_t tjMc, bool tempValid) {
     MISC_LOG("OrinPlatformMisc: emc cur=%lldMHz max=%lluMHz min=%uMHz src=%s pairs=%u boost=%u\n",
              static_cast<long long>(curHz / 1000000), static_cast<unsigned long long>(maxHz / 1000000ULL),
              minKhz / 1000u, src, pairs, allow ? 1u : 0u);
-    if (!allow || curHz <= 0 || !orin_emc_needs_boost(curHz, maxHz)) return;
-    if (tempValid && tjMc >= kOrinCpuThrottleOnTjMc) {
-        MISC_LOG("OrinPlatformMisc: emc boost skipped, tj=%d.%dC\n", tjMc / 1000, tjMc % 1000 / 100);
-        return;
-    }
+    if (!allow || maxHz == 0u) return;
 
     const uint32_t maxKhz = static_cast<uint32_t>(maxHz / 1000ULL);
+    gEmcMaxKhz = maxKhz;
+
+    // Probe which BPMP EMC control mechanism works on this firmware (BWMGR kHz, BWMGR kBps, or CLK_EMC).
+    EmcControlMode detectedMode = kEmcModeNone;
     if (bpmpMrqSupported(bpmp, kTegraBpmpMrqBwmgrInt)) {
         BpmpBwmgrIntReq q = {};
         q.cmd = kTegraBpmpCmdBwmgrIntQueryAbi;
@@ -423,20 +494,25 @@ void inspectAndBoostEmc(tegra_bpmp_t *bpmp, int32_t tjMc, bool tempValid) {
         uint64_t rate = 0u;
         int rc = bwmgrIntTransfer(bpmp, q, nullptr, &err);
         if (rc == 0 && err == 0) {
-            // Floor in kHz first; LPDDR5 x256 => 32 B per EMC clock as the kBps fallback.
+            BpmpBwmgrIntReq cap = {};
+            cap.cmd = kTegraBpmpCmdBwmgrIntCapSet;
+            cap.u.cap.rate = maxHz;
+            (void)bwmgrIntTransfer(bpmp, cap, nullptr, &err);
+
             rc = bwmgrCalcAndSetFloor(bpmp, maxKhz, kTegraBwmgrIntUnitKhz, &rate, &err);
             MISC_LOG("OrinPlatformMisc: emc bwmgr floor=%ukHz rc=%d err=%d rate=%lluMHz\n",
                      maxKhz, rc, err, static_cast<unsigned long long>(rate / 1000000ULL));
-            if (rc != 0 || rate + 1000000ULL < maxHz) {
-                BpmpBwmgrIntReq cap = {};
-                cap.cmd = kTegraBpmpCmdBwmgrIntCapSet;
-                cap.u.cap.rate = maxHz;
-                const int capRc = bwmgrIntTransfer(bpmp, cap, nullptr, &err);
+            if (rc == 0 && err == 0 && rate + 1000000ULL >= maxHz) {
+                detectedMode = kEmcModeBwmgrKhz;
+            } else {
                 const uint64_t kbps64 = static_cast<uint64_t>(maxKhz) * 32ULL;
                 const uint32_t kbps = (kbps64 > 0xffffffffULL) ? 0xffffffffu : static_cast<uint32_t>(kbps64);
                 rc = bwmgrCalcAndSetFloor(bpmp, kbps, kTegraBwmgrIntUnitKbps, &rate, &err);
-                MISC_LOG("OrinPlatformMisc: emc bwmgr cap_rc=%d floor=%ukBps rc=%d err=%d rate=%lluMHz\n",
-                         capRc, kbps, rc, err, static_cast<unsigned long long>(rate / 1000000ULL));
+                MISC_LOG("OrinPlatformMisc: emc bwmgr floor=%ukBps rc=%d err=%d rate=%lluMHz\n",
+                         kbps, rc, err, static_cast<unsigned long long>(rate / 1000000ULL));
+                if (rc == 0 && err == 0 && rate + 1000000ULL >= maxHz) {
+                    detectedMode = kEmcModeBwmgrKbps;
+                }
             }
         } else {
             MISC_LOG("OrinPlatformMisc: emc bwmgr calc_and_set unsupported rc=%d err=%d\n", rc, err);
@@ -444,19 +520,48 @@ void inspectAndBoostEmc(tegra_bpmp_t *bpmp, int32_t tjMc, bool tempValid) {
     } else {
         MISC_LOG("OrinPlatformMisc: emc MRQ_BWMGR_INT unsupported\n");
     }
+
     IOSleep(5);
     int64_t nowHz = emcRateHz(bpmp);
-    if (orin_emc_needs_boost(nowHz, maxHz)) {
+    if (detectedMode == kEmcModeNone || orin_emc_needs_boost(nowHz, maxHz)) {
         int64_t actual = 0;
         const int rc = tegra_bpmp_clk_set_rate(bpmp, kTegraClkEmc, static_cast<int64_t>(maxHz), &actual);
         MISC_LOG("OrinPlatformMisc: emc clk set_rate rc=%d err=%d actual=%lldMHz\n",
                  rc, bpmp->last_bpmp_err, static_cast<long long>(actual / 1000000));
+        if (rc == 0) {
+            detectedMode = kEmcModeClkSetRate;
+        }
         IOSleep(5);
         nowHz = emcRateHz(bpmp);
     }
-    MISC_LOG("OrinPlatformMisc: emc %lldMHz->%lldMHz (max=%lluMHz)\n",
+
+    if (gEmcLock) IOLockLock(gEmcLock);
+    gEmcMode = detectedMode;
+    gAppliedEmcFloorKhz = maxKhz;
+    gEmcReady = (detectedMode != kEmcModeNone);
+
+    // Apply any GPU DVFS floor requested while platformMiscWorker was in its 2s startup delay,
+    // or step down if boot Tj is already in thermal throttle territory.
+    uint32_t initialTargetKhz = maxKhz;
+    const uint32_t pendingGpuKhz = __atomic_load_n(&gPendingGpuEmcFloorKhz, __ATOMIC_ACQUIRE);
+    if (pendingGpuKhz != 0u) {
+        initialTargetKhz = orin_effective_emc_floor_khz(pendingGpuKhz, gEmcSysMinFloorKhz, gEmcMaxKhz);
+    } else if (tempValid && tjMc >= kOrinCpuThrottleOnTjMc) {
+        initialTargetKhz = orin_effective_emc_floor_khz(kOrinEmcDisplayMinFloorKhz, gEmcSysMinFloorKhz, gEmcMaxKhz);
+    }
+    if (gEmcReady && initialTargetKhz != gAppliedEmcFloorKhz) {
+        uint64_t appliedHz = 0u;
+        if (applyEmcFloorKhzLocked(bpmp, initialTargetKhz, &appliedHz) == 0) {
+            gAppliedEmcFloorKhz = initialTargetKhz;
+            nowHz = (appliedHz > 0u) ? static_cast<int64_t>(appliedHz) : emcRateHz(bpmp);
+        }
+    }
+    if (gEmcLock) IOLockUnlock(gEmcLock);
+
+    MISC_LOG("OrinPlatformMisc: emc %lldMHz->%lldMHz (max=%lluMHz mode=%u floor=%ukHz)\n",
              static_cast<long long>(curHz / 1000000), static_cast<long long>(nowHz / 1000000),
-             static_cast<unsigned long long>(maxHz / 1000000ULL));
+             static_cast<unsigned long long>(maxHz / 1000000ULL),
+             static_cast<unsigned>(detectedMode), gAppliedEmcFloorKhz);
 }
 
 void writeFanPwm(volatile uint8_t *pwmRegs, uint8_t duty, uint64_t pwmClkHz) {
@@ -478,11 +583,10 @@ void platformMiscWorker(void *arg, wait_result_t wr) {
     // Let early boot probes (NVMe/GPU/HDA/USB) claim BPMP first.
     IOSleep(2000);
 
-    tegra_bpmp_t bpmp = {};
     IOMemoryMap *hspMap = nullptr;
     IOMemoryMap *txMap = nullptr;
     IOMemoryMap *rxMap = nullptr;
-    if (!initBpmp(&bpmp, &hspMap, &txMap, &rxMap)) {
+    if (!initBpmp(&gMiscBpmp, &hspMap, &txMap, &rxMap)) {
         if (rxMap) rxMap->release();
         if (txMap) txMap->release();
         if (hspMap) hspMap->release();
@@ -491,9 +595,9 @@ void platformMiscWorker(void *arg, wait_result_t wr) {
     }
 
     int32_t cpuMc = 0, gpuMc = 0, tjMc = 0;
-    const bool cpuOk = (readThermalTempMc(&bpmp, kTegraThermalZoneCpu, &cpuMc) == 0);
-    const bool gpuOk = (readThermalTempMc(&bpmp, kTegraThermalZoneGpu, &gpuMc) == 0);
-    const bool tjOk = (readThermalTempMc(&bpmp, kTegraThermalZoneTjMax, &tjMc) == 0);
+    const bool cpuOk = (readThermalTempMc(&gMiscBpmp, kTegraThermalZoneCpu, &cpuMc) == 0);
+    const bool gpuOk = (readThermalTempMc(&gMiscBpmp, kTegraThermalZoneGpu, &gpuMc) == 0);
+    const bool tjOk = (readThermalTempMc(&gMiscBpmp, kTegraThermalZoneTjMax, &tjMc) == 0);
     if (gpuOk) {
         __atomic_store_n(&gOrinGpuTempMc, gpuMc, __ATOMIC_RELAXED);
         __atomic_store_n(&gOrinGpuTempValid, 1, __ATOMIC_RELEASE);
@@ -504,8 +608,8 @@ void platformMiscWorker(void *arg, wait_result_t wr) {
              tjMc / 1000, (tjMc < 0 ? -tjMc : tjMc) % 1000 / 100, tjOk ? 1u : 0u);
 
     CpuGovernor gov = {};
-    inspectAndBoostCpu(&bpmp, &gov, tjMc, tjOk);
-    inspectAndBoostEmc(&bpmp, tjMc, tjOk);
+    inspectAndBoostCpu(&gMiscBpmp, &gov, tjMc, tjOk);
+    inspectAndBoostEmc(&gMiscBpmp, tjMc, tjOk);
 
     bool govOn = gov.allowBoost && gov.ccplex != nullptr;
     bool anyCluster = false;
@@ -527,22 +631,14 @@ void platformMiscWorker(void *arg, wait_result_t wr) {
             pwmRegs = reinterpret_cast<volatile uint8_t *>(pwmMap->getVirtualAddress());
         }
     }
-    if (!fanOn && !govOn) {
-        if (gov.ccplexMap) gov.ccplexMap->release();
-        rxMap->release();
-        txMap->release();
-        hspMap->release();
-        thread_terminate(current_thread());
-        return;
-    }
 
     int64_t pwmClkHz = 0;
     uint8_t curPwm = kOrinFanMinPwm;
     bool fanForcedInit = false;
     if (fanOn) {
-        (void)tegra_bpmp_clk_enable(&bpmp, kTegraPwm3ClkId);
-        (void)tegra_bpmp_reset_deassert(&bpmp, kTegraPwm3ResetId);
-        if (tegra_bpmp_clk_get_rate(&bpmp, kTegraPwm3ClkId, &pwmClkHz) != 0 || pwmClkHz <= 0) {
+        (void)tegra_bpmp_clk_enable(&gMiscBpmp, kTegraPwm3ClkId);
+        (void)tegra_bpmp_reset_deassert(&gMiscBpmp, kTegraPwm3ResetId);
+        if (tegra_bpmp_clk_get_rate(&gMiscBpmp, kTegraPwm3ClkId, &pwmClkHz) != 0 || pwmClkHz <= 0) {
             pwmClkHz = static_cast<int64_t>(kTegraFanDefaultPwmClkHz);
         }
         const uint32_t initCsr = mmioRead32(pwmRegs, 0u);
@@ -556,18 +652,24 @@ void platformMiscWorker(void *arg, wait_result_t wr) {
     uint32_t failsafeLogged = 0u;
     for (;;) {
         int32_t hotMc = 0;
-        bool valid = (readThermalTempMc(&bpmp, kTegraThermalZoneTjMax, &hotMc) == 0);
+        bool valid = (readThermalTempMc(&gMiscBpmp, kTegraThermalZoneTjMax, &hotMc) == 0);
         if (!valid) {
-            valid = (readThermalTempMc(&bpmp, kTegraThermalZoneCpu, &hotMc) == 0);
+            valid = (readThermalTempMc(&gMiscBpmp, kTegraThermalZoneCpu, &hotMc) == 0);
         }
         int32_t loopGpuMc = 0;
-        if (readThermalTempMc(&bpmp, kTegraThermalZoneGpu, &loopGpuMc) == 0) {
+        const bool gpuReadOk = (readThermalTempMc(&gMiscBpmp, kTegraThermalZoneGpu, &loopGpuMc) == 0);
+        if (gpuReadOk) {
             __atomic_store_n(&gOrinGpuTempMc, loopGpuMc, __ATOMIC_RELAXED);
             __atomic_store_n(&gOrinGpuTempValid, 1, __ATOMIC_RELEASE);
         }
+        int32_t maxTempMc = hotMc;
+        if (gpuReadOk && (!valid || loopGpuMc > maxTempMc)) {
+            maxTempMc = loopGpuMc;
+        }
+        const uint32_t pollMs = orin_thermal_poll_interval_ms(maxTempMc, valid || gpuReadOk);
         if (govOn) cpuGovernorStep(&gov, hotMc, valid);
         if (!fanOn) {
-            IOSleep(kOrinFanPollMs);
+            IOSleep(pollMs);
             continue;
         }
         uint8_t nextPwm = curPwm;
@@ -588,7 +690,7 @@ void platformMiscWorker(void *arg, wait_result_t wr) {
             curPwm = nextPwm;
             fanForcedInit = false;
         }
-        IOSleep(kOrinFanPollMs);
+        IOSleep(pollMs);
     }
 }
 
@@ -654,8 +756,45 @@ extern "C" bool orin_get_gpu_temp_mc(int32_t *out_mc) {
     return true;
 }
 
+extern "C" int orin_set_gpu_emc_floor_khz(uint32_t floor_khz) {
+    const uint32_t clampedEarly = orin_effective_emc_floor_khz(
+        floor_khz, kOrinEmcDisplayMinFloorKhz, 0u);
+    __atomic_store_n(&gPendingGpuEmcFloorKhz, clampedEarly, __ATOMIC_RELEASE);
+
+    if (!gEmcLock) {
+        return 0;
+    }
+    IOLockLock(gEmcLock);
+    if (!gEmcAllowControl || !gEmcReady) {
+        IOLockUnlock(gEmcLock);
+        return 0;
+    }
+    const uint32_t targetKhz = orin_effective_emc_floor_khz(
+        floor_khz, gEmcSysMinFloorKhz, gEmcMaxKhz);
+    if (targetKhz == gAppliedEmcFloorKhz) {
+        IOLockUnlock(gEmcLock);
+        return 0;
+    }
+    const uint32_t prevKhz = gAppliedEmcFloorKhz;
+    uint64_t appliedHz = 0u;
+    const int rc = applyEmcFloorKhzLocked(&gMiscBpmp, targetKhz, &appliedHz);
+    if (rc == 0) {
+        gAppliedEmcFloorKhz = targetKhz;
+    }
+    IOLockUnlock(gEmcLock);
+
+    if (rc != 0) {
+        MISC_LOG("OrinPlatformMisc: gpu emc floor %u->%ukHz failed rc=%d\n", prevKhz, targetKhz, rc);
+    } else if (miscDebugEnabled()) {
+        MISC_LOG("OrinPlatformMisc: gpu emc floor %u->%ukHz (rate=%lluMHz)\n",
+                 prevKhz, targetKhz, static_cast<unsigned long long>(appliedHz / 1000000ULL));
+    }
+    return rc;
+}
+
 extern "C" void orin_platform_misc_start(void) {
     if (__atomic_exchange_n(&gStarted, 1, __ATOMIC_ACQ_REL) != 0) return;
+    gEmcLock = IOLockAlloc();
     thread_t thread = nullptr;
     if (kernel_thread_start(platformMiscWorker, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);

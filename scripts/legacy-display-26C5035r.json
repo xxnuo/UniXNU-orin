@@ -1956,7 +1956,8 @@
   "collectCompletionReports": 462,
   "applyStateRequest": 479,
   "create_default_fb_surface": 420,
-  "cancelSwapsAfterTimeout": 470,
+  "are_timings_enabled": 470,
+  "clear_up_swap_queue_gated": 471,
   "setNotifyTagMaskGated": 318,
   "factoryPortal": 361,
   "executeFactoryConfigurations": 362,
@@ -1985,7 +1986,8 @@
   "getRefreshAttributes": "bool getRefreshAttributes(uint64_t *,bool)",
   "collectCompletionReports": "IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0",
   "applyStateRequest": "int applyStateRequest(OriginalLegacyStateRequest *,bool)",
-  "cancelSwapsAfterTimeout": "bool cancelSwapsAfterTimeout()",
+  "are_timings_enabled": "bool are_timings_enabled() const=0",
+  "clear_up_swap_queue_gated": "void clear_up_swap_queue_gated()",
   "create_default_fb_surface": "void create_default_fb_surface()",
   "setNotifyTagMaskGated": "IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0",
   "factoryPortal": "IOReturn factoryPortal(void *,task_t)=0",
@@ -2005,6 +2007,7 @@
  "bindings": {
   "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffe000ac244b4",
   "__ZN25IOMobileFramebufferLegacyD2Ev": "0xfffffe000ac244ec",
+  "__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv": "0xfffffe000ac26dbc",
   "__ZN25IOMobileFramebufferLegacy10gMetaClassE": "0xfffffe000cc2cdf0",
   "__ZTV25IOMobileFramebufferLegacy": "0xfffffe00086232b8",
   "_native_legacy_surface_descriptor": "0xfffffe000aee2648",
@@ -2013,6 +2016,13 @@
   "_native_legacy_surface_stride": "0xfffffe000aee2780",
   "_native_legacy_surface_format": "0xfffffe000aee2744",
   "_native_legacy_surface_planes": "0xfffffe000aee27b0",
+  "_native_legacy_surface_plane_offset": "0xfffffe000aee28dc",
+  "_native_legacy_surface_plane_size": "0xfffffe000aee29a8",
+  "_native_legacy_surface_plane_width": "0xfffffe000aee2a74",
+  "_native_legacy_surface_plane_height": "0xfffffe000aee2b40",
+  "_native_legacy_surface_plane_stride": "0xfffffe000aee2da4",
+  "_native_legacy_surface_plane_element": "0xfffffe000aee2e70",
+  "_native_legacy_surface_copy_value": "0xfffffe000aee8898",
   "_native_legacy_surface_create": "0xfffffe000aef4218",
   "_native_legacy_surface_allocate": "0xfffffe000aede790",
   "_native_legacy_vsync_notify": "0xfffffe000ac2e678",
@@ -2048,6 +2058,34 @@
   [
    "0xfffffe000aee27b0",
    "5f2403d5009840b9c0035fd6"
+  ],
+  [
+   "0xfffffe000aee28dc",
+   "5f2403d57f2303d5fd7bbfa9"
+  ],
+  [
+   "0xfffffe000aee29a8",
+   "5f2403d57f2303d5fd7bbfa9"
+  ],
+  [
+   "0xfffffe000aee2a74",
+   "5f2403d57f2303d5fd7bbfa9"
+  ],
+  [
+   "0xfffffe000aee2b40",
+   "5f2403d57f2303d5fd7bbfa9"
+  ],
+  [
+   "0xfffffe000aee2da4",
+   "5f2403d57f2303d5fd7bbfa9"
+  ],
+  [
+   "0xfffffe000aee2e70",
+   "5f2403d57f2303d5fd7bbfa9"
+  ],
+  [
+   "0xfffffe000aee8898",
+   "5f2403d57f2303d5f657bda9"
   ]
  ],
  "display": {
@@ -2849,12 +2887,12 @@
    "opaque469_114276",
    "Ev"
   ],
-  "cancelSwapsAfterTimeout": [
-   "opaque470_169538",
+  "are_timings_enabled": [
+   "are_timings_enabled",
    "Ev"
   ],
-  "opaque471": [
-   "opaque471_150913",
+  "clear_up_swap_queue_gated": [
+   "clear_up_swap_queue_gated",
    "Ev"
   ],
   "opaque472": [

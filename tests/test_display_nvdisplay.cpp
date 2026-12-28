@@ -82,6 +82,17 @@ void testRegisterOffsets() {
     // Verify Tegra234 v04_02 base adjust (-0x610000) matches official nv-tegra headers.
     static_assert(kRegFeSwSysCap == 0x30000U);
     static_assert(kRegFeSwSysCapB == 0x30004U);
+    static_assert(kRegFeSwIhubCommonCapA == 0x30010U);
+    static_assert(kRegFeSwIhubCommonCapC == 0x30018U);
+    static_assert(regFeSwPostcompHeadHdrCapA(0U) == 0x30680U);
+    static_assert(regFeSwPostcompHeadHdrCapB(0U) == 0x30684U);
+    static_assert(regFeSwPostcompHeadHdrCapC(0U) == 0x30688U);
+    static_assert(regFeSwPrecompWinPipeHdrCapA(0U) == 0x30780U);
+    static_assert(regFeSwPrecompWinPipeHdrCapB(0U) == 0x30784U);
+    static_assert(kLutCtrlDirect10Identity == 0x00040508U);
+    static_assert(kLutCtrlDirect10IdentityInterp == 0x00040509U);
+    static_assert(kWinCompFactorOpaque == 0x00000011U);
+    static_assert(kWinCompFactorPremultAlpha == 0x00000712U);
     static_assert(kRegSfUser0Base == 0xE0000U);
     static_assert(regFeEvtStatHeadTiming(0U) == 0x1800U);
     static_assert(regFeEvtStatHeadTiming(1U) == 0x1804U);
@@ -262,12 +273,13 @@ void testSmmuIsoInspectAndStage1Table() {
     const SmmuSidReport repOther = inspectSmmu500Sid(makeOps(&smmu), kSidNisoNvdisplay);
     assert(repOther.valid && !repOther.sidMatched);
 
-    // Build 4-slot Stage-1 L3 leaves for a 4-page scattered surface.
+    // Build 12-slot Stage-1 L3 leaves for a 4-page scattered surface.
     const uint64_t pages[4] = {0x100000000ULL, 0x100010000ULL, 0x200040000ULL, 0x1035E00000ULL};
     std::vector<uint64_t> l3(kScanoutSlotMaxPages, 0xDEADBEEFULL);
     const uint32_t iova = buildSmmuIsoSlotLeaves(2U, pages, 4U, l3.data(), static_cast<uint32_t>(l3.size()));
     assert(iova == scanoutSlotIova(2U));
-    assert(iova == 0x82000000U);
+    assert(iova == 0x84000000U); // 0x80000000 + 2 * 0x02000000 (32 MiB stride)
+    assert(scanoutSlotIova(11U) == 0x96000000U);
     assert(l3[0] == (0x100000000ULL | kSmmuIsoPtePageRoNc));
     assert(l3[3] == (0x1035E00000ULL | kSmmuIsoPtePageRoNc));
     assert(l3[4] == 0ULL); // Trailing leaves cleared
@@ -279,20 +291,27 @@ void testSmmuIsoInspectAndStage1Table() {
     assert(buildSmmuIsoSlotLeaves(0U, badHigh, 1U, l3.data(), static_cast<uint32_t>(l3.size())) == 0U);
     assert(buildSmmuIsoSlotLeaves(kScanoutSlots, pages, 4U, l3.data(), static_cast<uint32_t>(l3.size())) == 0U);
 
-    // Build 3-level (39-bit VA, 4K granule) Stage-1 skeleton with 0x1035E00000 boot FB identity map.
-    static uint64_t l1[512], l2Slots[512], l2Boot[512], l3All[kScanoutSlots * kScanoutSlotMaxPages];
+    // Build 3-level (39-bit VA, 4K granule) Stage-1 skeleton with 0x1035E00000 boot FB identity map + LUT window.
+    static uint64_t l1[512], l2Slots[512], l2Boot[512], l3All[kScanoutSlots * kScanoutSlotMaxPages], l3Lut[512];
     assert(smmuPageSize(kSmmuIdr1PageSize64k) == 0x10000U);
     assert(smmuCbOffset(kSmmuIdr1PageSize64k | (2U << kSmmuIdr1NumPageNdxShift), 0U) == (8U * 0x10000U));
     assert(buildSmmuIsoS1Tables(l1, l2Slots, 0x120001000ULL, l2Boot, 0x120002000ULL,
-                                l3All, 0x120010000ULL, 0x1035E00000ULL, 0x870000ULL));
+                                l3All, 0x120010000ULL, 0x1035E00000ULL, 0x870000ULL,
+                                l3Lut, 0x120200000ULL, 0x120300000ULL, kLutPages));
     assert(l1[2] == (0x120001000ULL | kSmmuIsoPteTable));
     assert(l1[64] == (0x120002000ULL | kSmmuIsoPteTable));
     // 0x1035E00000..0x1036670000 spans 5 x 2 MiB blocks starting at L2 index 0x1AF.
     assert(l2Boot[0x1AF] == (0x1035E00000ULL | kSmmuIsoBlockRoNc));
     assert(l2Boot[0x1B3] == (0x1036600000ULL | kSmmuIsoBlockRoNc));
     assert(l2Boot[0x1B4] == 0ULL);
-    // Slot 2 starts at L2 index 16 -> l3All[16 * 512]
-    assert(l2Slots[16] == ((0x120010000ULL + 16ULL * 4096ULL) | kSmmuIsoPteTable));
+    // Slot 2 starts at L2 index 32 (2 * 16 L3 tables) -> l3All[32 * 512]
+    assert(l2Slots[32] == ((0x120010000ULL + 32ULL * 4096ULL) | kSmmuIsoPteTable));
+    // LUT window starts at L2 index 192 (0x98000000) -> l3Lut[0..7]
+    assert(kLutIovaBase == 0x98000000U);
+    assert(l2Slots[kLutIovaL2Index] == (0x120200000ULL | kSmmuIsoPteTable));
+    assert(l3Lut[0] == (0x120300000ULL | kSmmuIsoPtePageRoNc));
+    assert(l3Lut[7] == (0x120307000ULL | kSmmuIsoPtePageRoNc));
+    assert(l3Lut[8] == 0ULL);
     // Reject boot FB in the same 1 GiB region as scanout slots (0x80000000).
     assert(!buildSmmuIsoS1Tables(l1, l2Slots, 0x120001000ULL, l2Boot, 0x120002000ULL,
                                  l3All, 0x120010000ULL, 0x80000000ULL, 0x870000ULL));
@@ -638,6 +657,401 @@ void testStage2InstMemAndNvc67ePushbuffer() {
     assert(wpll.vblankCount == 2ULL);
 }
 
+// Helper to replay an NVC67E/NVC67D/NVC67B pushbuffer packet into a flat method->dword register map.
+std::unordered_map<uint32_t, uint32_t> decodePushbufferMethods(const uint32_t *words, uint32_t putBytes) {
+    std::unordered_map<uint32_t, uint32_t> out;
+    const uint32_t nWords = putBytes >> 2;
+    uint32_t i = 0U;
+    while (i < nWords) {
+        const uint32_t hdr = words[i++];
+        assert((hdr >> 29) == 0U); // METHOD opcode
+        const uint32_t count = (hdr >> 18) & 0x3FFU;
+        const uint32_t baseOff = hdr & 0xFFFCU;
+        assert(i + count <= nWords);
+        for (uint32_t k = 0U; k < count; ++k) {
+            out[baseOff + k * 4U] = words[i++];
+        }
+    }
+    return out;
+}
+
+void testPhase4MultiLayerYuvAndCoreActivation() {
+    using namespace orin_dce;
+
+    // 1. Verify NVC67B UDISP offsets & channel numbers (0xA0000 + w*0x1000, CHN_NUM = 33+w).
+    static_assert(udispWinImmAssy(0U) == 0xA0000U);
+    static_assert(udispWinImmArmed(0U) == 0xA0800U);
+    static_assert(udispWinImmAssy(3U) == 0xA3000U);
+    static_assert(dispChnNumWin(0U) == 1U && dispChnNumWin(3U) == 4U);
+    static_assert(dispChnNumWinImm(0U) == 33U && dispChnNumWinImm(3U) == 36U);
+    static_assert(eyeAndPlaneToCtxDmaIdx(0U, 0U) == 0U);
+    static_assert(eyeAndPlaneToCtxDmaIdx(0U, 1U) == 2U); // Quirk #2: Plane 1 UV -> ISO(2)/OFFSET(2)!
+    static_assert(kWinParamsNv12 == 0x00080038U);        // Quirk #3: Bug 1640117 SWAP_UV
+    static_assert(kWinParamsP010 == 0x00080058U);
+
+    // 2. Verify pure-integer FP16 LUT generator & 32 KiB resident LUT layout.
+    static_assert(unorm10ToFp16Bits(0U) == 0x0000U);
+    static_assert(unorm10ToFp16Bits(1U) == 0x1400U);    // 2^-10
+    static_assert(unorm10ToFp16Bits(512U) == 0x3800U);  // 0.5
+    static_assert(unorm10ToFp16Bits(1023U) == 0x3BFEU); // 1023/1024
+    static_assert(unorm10ToFp16Bits(1024U) == 0x3C00U); // 1.0
+
+    std::vector<uint8_t> lutBuf(kLutTotalBytes, 0xAAU);
+    buildAllDisplayLuts(lutBuf.data());
+    const auto *ilut = reinterpret_cast<const uint16_t *>(lutBuf.data() + kLutOffIlutIdentity + 32U);
+    assert(ilut[0 * 4 + 0] == 0x0000U && ilut[0 * 4 + 3] == 0x0000U);
+    assert(ilut[512 * 4 + 1] == 0x3800U);
+    assert(ilut[1023 * 4 + 2] == 0x3BFEU);
+    assert(ilut[1024 * 4 + 0] == 0x3BFEU); // Entry 1024 duplicates 1023 per nvkms
+    // Verify PQ EOTF VSS header packs 64 x 3-bit segment log2 sizes (first two are 6,6 -> 0b110_110 = 0x36).
+    uint64_t pqVss0 = 0ULL;
+    std::memcpy(&pqVss0, lutBuf.data() + kLutOffIlutPqEotf, sizeof(pqVss0));
+    assert((pqVss0 & 0x3FULL) == ((6ULL << 3) | 6ULL));
+    const auto *pqEnt = reinterpret_cast<const uint16_t *>(lutBuf.data() + kLutOffIlutPqEotf + 32U);
+    assert(pqEnt[506 * 4 + 0] == 0x57D1U && pqEnt[507 * 4 + 0] == 0x57D1U);
+    const auto *olut = reinterpret_cast<const uint16_t *>(lutBuf.data() + kLutOffOlutIdentity + 32U);
+    assert(olut[0] == 0U && olut[1023 * 4 + 0] == static_cast<uint16_t>(1023U << 6) &&
+           olut[1024 * 4 + 0] == static_cast<uint16_t>(1023U << 6));
+
+    // 3. Verify Quirk #1: Per-window DISP_INST_MEM multi-channel binding never overwrites another window/client!
+    std::vector<uint8_t> instMem(kDispInstMemBytes, 0U);
+    const uint32_t clients[2] = {0xC1D00001U, 0U};
+    for (uint32_t slot = 0U; slot < kScanoutSlots; ++slot) {
+        const uint32_t hCtx = 0xD0001000U + slot;
+        const uint32_t instOff = 0x2060U + slot * kDispCtxDmaStrideBytes;
+        assert(dispInstMemWriteCtxDma(instMem.data(), instOff, 0x80000000ULL + slot * 0x02000000ULL, 0x800000ULL));
+        for (uint32_t w = 0U; w < kOverlayWindows; ++w) {
+            for (uint32_t cli : clients) {
+                assert(dispInstMemBindHash(instMem.data(), cli, hCtx, instOff, dispChnNumWin(w)));
+            }
+        }
+    }
+    // Verify EVERY single (client, slotHandle, dispChnNumWin(w)) triple is independently discoverable by linear probe!
+    for (uint32_t slot = 0U; slot < kScanoutSlots; ++slot) {
+        const uint32_t hCtx = 0xD0001000U + slot;
+        const uint32_t instOff = 0x2060U + slot * kDispCtxDmaStrideBytes;
+        for (uint32_t w = 0U; w < kOverlayWindows; ++w) {
+            const uint32_t chn = dispChnNumWin(w);
+            for (uint32_t cli : clients) {
+                const uint32_t start = dispInstMemHash(cli, hCtx, chn) & (kDispHashEntries - 1U);
+                const uint32_t wantCtx = dispInstMemHashContext(cli, instOff, chn);
+                bool found = false;
+                for (uint32_t p = 0U; p < kDispHashEntries; ++p) {
+                    uint32_t cur[2] = {};
+                    std::memcpy(cur, instMem.data() + ((start + p) & (kDispHashEntries - 1U)) * 8U, 8U);
+                    assert(cur[0] != 0U); // Must find before hitting an empty slot!
+                    if (cur[0] == hCtx && cur[1] == wantCtx) {
+                        found = true;
+                        break;
+                    }
+                }
+                assert(found);
+            }
+        }
+    }
+
+    // 4. Verify Quirk #4: NVC67B screen destination (dx, dy) + interlock packet.
+    uint32_t immWords[64] = {};
+    Nvc67ePushbuffer immPb;
+    immPb.init(immWords, sizeof(immWords));
+    assert(immPb.encodeWinImmPointOut(-16, 140, true /*interlockWithWin*/, true /*releaseElv*/));
+    auto immMap = decodePushbufferMethods(immWords, immPb.putBytes);
+    assert(immMap[kWinImmMethSetPointOut0] == ((140U << 16) | static_cast<uint16_t>(int16_t(-16))));
+    assert(immMap[kWinImmMethUpdate] == (kWinImmUpdateReleaseElv | kWinImmUpdateInterlockWin));
+
+    // 5. Verify Quirks #2, #3, #5: Scaled 4K P010 HDR/BT.2020 video on win0 + Premult-Alpha BGRA UI on win2.
+    uint32_t winWords[1024] = {};
+    Nvc67ePushbuffer winPb;
+    winPb.init(winWords, sizeof(winWords));
+    Nvc67eMultiWinConfig p010 = {};
+    p010.winIdx            = 0U;
+    p010.hCtxDmaIso        = 0xD0001003U;
+    p010.isYuv420          = true;
+    p010.tenBit            = true;
+    p010.fullRange         = false;
+    p010.usePqIlut         = true;
+    p010.opaqueBlend       = true;
+    p010.useTaps5          = true;  // 3840->1920 (2x) or >2x with 5-tap
+    p010.enableScalingCsc  = true;
+    p010.yuvMatrix         = 2020U;
+    p010.params            = kWinParamsP010;
+    p010.surfWidth         = 3840U;
+    p010.surfHeight        = 2160U;
+    p010.sx                = 0U;
+    p010.sy                = 0U;
+    p010.sw                = 3840U;
+    p010.sh                = 2160U;
+    p010.dw                = 1920U;
+    p010.dh                = 1080U;
+    p010.pitch0Bytes       = 7680U;      // 3840 * 2B (64B aligned)
+    p010.pitch1Bytes       = 7680U;
+    p010.offset0Bytes      = 0x000100U;  // 256B aligned Y base
+    p010.offset1Bytes      = 0xFD2100U;  // 256B aligned UV base
+    p010.hIlutCtx          = 0xD000B011U;
+    p010.interlockWithImm  = true;
+    p010.winInterlockMask  = 0x5U;       // win0 + win2
+    assert(encodeNvc67eMultiLayerWindow(winPb, p010));
+
+    auto m0 = decodePushbufferMethods(winWords, winPb.putBytes);
+    assert(m0[kWinMethSetParams] == 0x00080058U);
+    assert(m0[winMethSetPlanarStor(0U)] == (7680U >> 6));
+    assert(m0[winMethSetPlanarStor(1U)] == (7680U >> 6));
+    assert(m0[winMethSetPlanarStor(2U)] == 0U);
+    // Stereo dual-plane ContextDMA & Offset indexing: Y -> 0, UV -> 2, unused 1,3,4,5 -> 0!
+    assert(m0[winMethSetCtxDmaIso(0U)] == 0xD0001003U);
+    assert(m0[winMethSetCtxDmaIso(1U)] == 0U);
+    assert(m0[winMethSetCtxDmaIso(2U)] == 0xD0001003U);
+    assert(m0[winMethSetCtxDmaIso(3U)] == 0U && m0[winMethSetCtxDmaIso(4U)] == 0U && m0[winMethSetCtxDmaIso(5U)] == 0U);
+    assert(m0[winMethSetOffset(0U)] == (0x000100U >> 8));
+    assert(m0[winMethSetOffset(1U)] == 0U);
+    assert(m0[winMethSetOffset(2U)] == (0xFD2100U >> 8));
+    assert(m0[kWinMethSetSizeIn] == ((2160U << 16) | 3840U));
+    assert(m0[kWinMethSetSizeOut] == ((1080U << 16) | 1920U));
+    assert(m0[kWinMethSetInputScaler] == kWinScalerTaps5HV);
+    assert(m0[kWinMethSetFmtCoeffC00] == kFmtBt2020Limited.coeff[0]);
+    assert(m0[kWinMethSetIlutControl] == kIlutCtrlSegmentedPq512);
+    assert(m0[kWinMethSetCtxDmaIlut] == 0xD000B011U);
+    assert(m0[kWinMethSetCsc00Control] == 1U && m0[kWinMethSetCsc0LutCtrl] == kWinCscLutEnableInterp);
+    assert(m0[kWinMethSetCsc10Control] == 1U && m0[kWinMethSetCsc1LutCtrl] == kWinCscLutEnableInterp);
+    assert(m0[kWinMethSetCompControl] == (40U << 4)); // DEPTH=40, BYPASS=0
+    assert(m0[kWinMethSetCompAlpha] == 0U);           // K1=0 for OPAQUE per nvkms-evo3.c:4691
+    assert(m0[kWinMethSetCompFactor] == kWinCompFactorOpaque);
+    assert(m0.count(kWinMethSetScanDir) == 0U);       // omitted when supportsHvFlip=false
+    assert(m0.count(kWinMethSetCtxDmaTmoLut) == 0U);  // omitted when tmoPresent=false
+    assert(m0[kWinMethSetWinInterlock] == 0x5U);
+    assert(m0[kWinMethUpdate] == (kWinUpdateReleaseElv | kWinUpdateInterlockWinImm));
+
+    // Cut-down SoC window (no TMO, no CSC0/CSC1, no HV_FLIP): MUST omit all unavailable block methods!
+    Nvc67eMultiWinConfig cutWin = {};
+    cutWin.winIdx          = 1U;
+    cutWin.hCtxDmaIso      = 0xD0001005U;
+    cutWin.opaqueBlend     = false;
+    cutWin.params          = kWinFmtA8R8G8B8;
+    cutWin.surfWidth       = 1920U;
+    cutWin.surfHeight      = 1080U;
+    cutWin.sw              = 1920U;
+    cutWin.sh              = 1080U;
+    cutWin.dw              = 1920U;
+    cutWin.dh              = 1080U;
+    cutWin.pitch0Bytes     = 7680U;
+    cutWin.hIlutCtx        = 0xD000B010U;
+    cutWin.supportsHvFlip  = false;
+    cutWin.csc0Present     = false;
+    cutWin.cscLutsPresent  = false;
+    cutWin.csc10Present    = false;
+    cutWin.csc11Present    = false;
+    cutWin.tmoPresent      = false;
+    winPb.init(winWords, sizeof(winWords));
+    assert(encodeNvc67eMultiLayerWindow(winPb, cutWin));
+    auto mCut = decodePushbufferMethods(winWords, winPb.putBytes);
+    assert(mCut.count(kWinMethSetScanDir) == 0U);
+    assert(mCut.count(kWinMethSetCtxDmaTmoLut) == 0U);
+    assert(mCut.count(kWinMethSetOffsetTmoLut) == 0U);
+    assert(mCut.count(kWinMethSetCsc00Control) == 0U);
+    assert(mCut.count(kWinMethSetCsc0LutCtrl) == 0U);
+    assert(mCut.count(kWinMethSetCsc01Control) == 0U);
+    assert(mCut.count(kWinMethSetCsc10Control) == 0U);
+    assert(mCut.count(kWinMethSetCsc1LutCtrl) == 0U);
+    assert(mCut.count(kWinMethSetCsc11Control) == 0U);
+    assert(mCut[kWinMethSetCompAlpha] == 255U);
+    assert(mCut[kWinMethSetCompFactor] == 0x00000712U); // MATCH=PREMULT_ALPHA, NO_MATCH=OPAQUE
+
+    // Full-featured window with HV_FLIP + TMO_PRESENT enabled emits both methods cleanly.
+    Nvc67eMultiWinConfig fullWin = cutWin;
+    fullWin.supportsHvFlip = true;
+    fullWin.tmoPresent     = true;
+    winPb.init(winWords, sizeof(winWords));
+    assert(encodeNvc67eMultiLayerWindow(winPb, fullWin));
+    auto mFull = decodePushbufferMethods(winWords, winPb.putBytes);
+    assert(mFull.count(kWinMethSetScanDir) == 1U && mFull[kWinMethSetScanDir] == 0U);
+    assert(mFull.count(kWinMethSetCtxDmaTmoLut) == 1U && mFull[kWinMethSetCtxDmaTmoLut] == 0U);
+    assert(mFull.count(kWinMethSetOffsetTmoLut) == 1U && mFull[kWinMethSetOffsetTmoLut] == 0U);
+
+    // Reject unaligned UV offset (not 256B aligned), non-64B UV pitch, or odd YUV crop.
+    Nvc67eMultiWinConfig badYuv = p010;
+    badYuv.offset1Bytes = 0xFD2080U; // 128B aligned, NOT 256B aligned!
+    winPb.init(winWords, sizeof(winWords));
+    assert(!encodeNvc67eMultiLayerWindow(winPb, badYuv));
+    badYuv = p010;
+    badYuv.pitch1Bytes = 7696U; // not 64B aligned
+    assert(!encodeNvc67eMultiLayerWindow(winPb, badYuv));
+    badYuv = p010;
+    badYuv.sx = 1U; // odd YUV420 crop
+    assert(!encodeNvc67eMultiLayerWindow(winPb, badYuv));
+
+    // Upper BGRA UI overlay on win2: DEPTH=20, PREMULT_ALPHA, Identity SDR ILUT, CSC0/1 disabled.
+    Nvc67eMultiWinConfig ui = {};
+    ui.winIdx       = 2U;
+    ui.hCtxDmaIso   = 0xD0001007U;
+    ui.opaqueBlend  = false;
+    ui.params       = kWinFmtA8R8G8B8;
+    ui.surfWidth    = 1920U;
+    ui.surfHeight   = 1080U;
+    ui.sw           = 1920U;
+    ui.sh           = 1080U;
+    ui.dw           = 1920U;
+    ui.dh           = 1080U;
+    ui.pitch0Bytes  = 7680U;
+    ui.hIlutCtx     = 0xD000B010U;
+    winPb.init(winWords, sizeof(winWords));
+    assert(encodeNvc67eMultiLayerWindow(winPb, ui));
+    auto m2 = decodePushbufferMethods(winWords, winPb.putBytes);
+    assert(m2[kWinMethSetCompControl] == (20U << 4)); // 40 - 2*10 = 20
+    assert(m2[kWinMethSetCompAlpha] == 255U);
+    assert(m2[kWinMethSetCompFactor] == kWinCompFactorPremultAlpha);
+    assert(m2[kWinMethSetIlutControl] == kLutCtrlDirect10Identity);
+    assert(m2[kWinMethSetCsc00Control] == 0U && m2[kWinMethSetCsc11Control] == 0U);
+
+    // 6. Verify clean window disable zeroes all 6 CTX_DMA_ISO & OFFSET registers and respects SoC caps.
+    winPb.init(winWords, sizeof(winWords));
+    assert(winPb.encodeWindowDisable(0x1U, 0xD000B002U, 8U));
+    auto mDis = decodePushbufferMethods(winWords, winPb.putBytes);
+    assert(mDis.count(kWinMethSetScanDir) == 0U);
+    assert(mDis.count(kWinMethSetCtxDmaTmoLut) == 0U);
+    for (uint32_t idx = 0U; idx < 6U; ++idx) {
+        assert(mDis.count(winMethSetCtxDmaIso(idx)) == 1U && mDis[winMethSetCtxDmaIso(idx)] == 0U);
+        assert(mDis.count(winMethSetOffset(idx)) == 1U && mDis[winMethSetOffset(idx)] == 0U);
+    }
+    winPb.init(winWords, sizeof(winWords));
+    assert(winPb.encodeWindowDisable(0x1U, 0xD000B002U, 8U, nullptr, true /*supportsHvFlip*/, true /*tmoPresent*/));
+    auto mDisFull = decodePushbufferMethods(winWords, winPb.putBytes);
+    assert(mDisFull.count(kWinMethSetScanDir) == 1U && mDisFull[kWinMethSetScanDir] == 0U);
+    assert(mDisFull.count(kWinMethSetCtxDmaTmoLut) == 1U && mDisFull[kWinMethSetCtxDmaTmoLut] == 0U);
+
+    // 7. Verify Safe Non-Modeset NVC67D Core Activation preserves UEFI SOR/raster & strips stale handles.
+    FakeMmio disp;
+    const uint32_t h0 = coreHeadBase(0U);
+    disp.regs[kUdispCoreArmed + coreSorBase(0U) + 0x00U] = 0x80000001U; // UEFI SOR0 owner=HEAD0
+    disp.regs[kUdispCoreArmed + h0 + 0x064U] = (1125U << 16) | 2200U;   // UEFI HEAD0 raster size
+    disp.regs[kUdispCoreArmed + h0 + kCoreHeadCtxDmaCursor0Off] = 0x45560099U; // stale UEFI cursor handle!
+    disp.regs[kUdispCoreArmed + h0 + kCoreHeadCtrlCursorOff] = (1U << 31) | 0x5U; // cursor ENABLE bit 31 set
+    disp.regs[kUdispCoreArmed + h0 + kCoreHeadCtxDmaCrcOff] = 0x455600AAU;     // stale UEFI CRC handle!
+    disp.regs[kUdispCoreArmed + coreWinSetUsageBounds(0U)] = 2048U;
+
+    uint32_t coreWords[1024] = {};
+    Nvc67ePushbuffer corePb;
+    corePb.init(coreWords, sizeof(coreWords));
+    PrecompWinCaps caps[3] = {
+        {true, true, true, true, true, true, false, 4U, 4U, 4096U, 4096U},
+        {true, true, true, true, true, true, false, 4U, 4U, 4096U, 4096U},
+        {true, true, true, true, true, true, false, 4U, 4U, 4096U, 4096U},
+    };
+    assert(encodeNvc67dCoreActivation(corePb, makeOps(&disp), 0U /*activeHead*/, 1920U,
+                                      3U /*numActiveWins*/, 0x3FU /*6 HW windows*/,
+                                      caps, 0xD000B012U /*hOlutCtx*/, 0x1U /*interlock win0*/));
+    auto mCore = decodePushbufferMethods(coreWords, corePb.putBytes);
+    assert(mCore[coreSorBase(0U) + 0x00U] == 0x80000001U);
+    assert(mCore[h0 + 0x064U] == ((1125U << 16) | 2200U));
+    assert(mCore.count(h0 + kCoreHeadCtxDmaCursor0Off) == 0U); // stripped!
+    assert(mCore.count(h0 + kCoreHeadCtxDmaCrcOff) == 0U);     // stripped!
+    assert((mCore[h0 + kCoreHeadCtrlCursorOff] & (1U << 31)) == 0U); // cursor ENABLE cleared!
+    assert(mCore[h0 + kCoreHeadOlutControlOff] == kLutCtrlDirect10IdentityInterp);
+    assert(mCore[h0 + kCoreHeadCtxDmaOlutOff] == 0xD000B012U);
+    assert(mCore[h0 + kCoreHeadOcsc0ControlOff] == 0U);
+    assert(mCore.count(h0 + kCoreHeadOcsc0CoeffC00Off) == 0U); // Tegra234 OCSC0_PRESENT=0: never emit 0x2244..0x2270!
+    // Windows 0..2 owned by HEAD0 (0), Windows 3..5 explicitly set to OWNER_NONE (0xF)!
+    assert(mCore[coreWinSetControl(0U)] == 0U);
+    assert(mCore[coreWinSetControl(1U)] == 0U);
+    assert(mCore[coreWinSetControl(2U)] == 0U);
+    assert(mCore[coreWinSetControl(3U)] == kCoreWinOwnerNone);
+    assert(mCore[coreWinSetControl(4U)] == kCoreWinOwnerNone);
+    assert(mCore[coreWinSetControl(5U)] == kCoreWinOwnerNone);
+    assert(mCore[coreWinSetFmtBounds(2U)] == kCoreWinFmtBoundsOverlay);
+    assert(mCore[coreWinSetMaxInputScale(2U)] == kCoreWinMaxScale4x);
+    assert(mCore[kCoreMethSetWinInterlock] == 0x1U);
+    assert(mCore[kCoreMethUpdate] == 1U);
+
+    // 8. Verify Two-Step Decoupled Core Activation (Error Code 37 & BYPASS<->OLUT hardware rules)
+    //    + Tegra234 DCE RM SET_IMP_INIT_INFO / GET_VALID_HEAD_WINDOW_ASSIGNMENT / MODESET event ABIs!
+    static_assert(sizeof(Nv2080DispSetImpInitInfoParams) == 492U, "SET_IMP_INIT_INFO size");
+    static_assert(sizeof(Nv0073GetValidHeadWinAssignParams) == 36U, "GET_VALID_HEAD_WINDOW_ASSIGNMENT size");
+    static_assert(sizeof(RpcDisplayModesetEvent) == 12U, "RpcDisplayModesetEvent size");
+
+    // Step 1A: non-interlocked window assignment (e.g. non-contiguous {0, 2, 4} = 0x15) with Core notifier
+    //          (NOTIFY_ENABLE bit 12 set!), OLUT=0 & OCSC0=0 while win0 is still in BYPASS=ENABLE!
+    PrecompWinCaps hwCaps[8] = {};
+    for (uint32_t i = 0U; i < 6U; ++i) {
+        hwCaps[i] = {true, true, true, true, true, true, false, 4U, 4U, 4096U, 4096U};
+    }
+    disp.regs[kUdispCoreArmed + coreWinSetControl(1U)] = 1U; // win1 owned by HEAD1 -> must be preserved!
+    disp.regs[kUdispCoreArmed + coreWinSetFmtBounds(1U)] = 0x4U;
+    disp.regs[kUdispCoreArmed + coreWinSetUsageBounds(1U)] = 1920U;
+    corePb.init(coreWords, sizeof(coreWords));
+    assert(encodeNvc67dCoreWindowSetup(corePb, makeOps(&disp), 0U /*activeHead*/, 1920U,
+                                       0x15U /*win0, win2, win4*/, 0x3FU, hwCaps,
+                                       0xD000B002U /*hNotifCtx*/, 12U /*notifOff16B*/));
+    auto mS1 = decodePushbufferMethods(coreWords, corePb.putBytes);
+    assert(mS1[kCoreMethSetCtxDmaNotif] == 0xD000B002U);
+    assert(mS1[kCoreMethSetNotifControl] == (kCoreNotifCtrlNotifyEnable | (12U << kCoreNotifCtrlOffShift)));
+    assert((mS1[h0 + kCoreHeadUsageBoundsOff] & kCoreHeadUsageOlutAllowed) != 0U);
+    assert(mS1[h0 + kCoreHeadOcsc0ControlOff] == 0U);
+    assert(mS1[h0 + kCoreHeadCtxDmaOlutOff] == 0U);
+    assert(mS1[coreWinSetControl(0U)] == 0U);
+    assert(mS1[coreWinSetControl(1U)] == 1U); // HEAD1 window preserved untouched!
+    assert(mS1[coreWinSetControl(2U)] == 0U);
+    assert(mS1[coreWinSetControl(3U)] == kCoreWinOwnerNone);
+    assert(mS1[coreWinSetControl(4U)] == 0U);
+    assert(mS1[coreWinSetControl(5U)] == kCoreWinOwnerNone);
+    assert(mS1[kCoreMethSetWinInterlock] == 0U); // MUST be 0 when changing window owners!
+    assert(mS1[kCoreMethUpdate] == 1U);
+
+    // Attempting to steal win1 (owned by HEAD1) onto HEAD0 must be rejected (Hardware Rule #1).
+    corePb.init(coreWords, sizeof(coreWords));
+    assert(!encodeNvc67dCoreWindowSetup(corePb, makeOps(&disp), 0U, 1920U, 0x03U /*win0+win1*/, 0x3FU, hwCaps));
+
+    // Step 1B: atomic postcomp interpolated DIRECT10 Identity OLUT activation interlocked with win0
+    //          (OCSC0 kept disabled with zero 0x2244..0x2270 writes; Core notifier disarmed per WAR 1945716).
+    corePb.init(coreWords, sizeof(coreWords));
+    assert(encodeNvc67dCorePostcompOlut(corePb, makeOps(&disp), 0U, 0xD000B012U, 0x1U /*win0*/, 0xFF102030U));
+    auto mS2 = decodePushbufferMethods(coreWords, corePb.putBytes);
+    assert(mS2[kCoreMethSetCtxDmaNotif] == 0U);
+    assert(mS2[kCoreMethSetNotifControl] == 0U);
+    assert(mS2[h0 + kCoreHeadCtxDmaOlutOff] == 0xD000B012U);
+    assert(mS2[h0 + kCoreHeadOlutControlOff] == kLutCtrlDirect10IdentityInterp);
+    assert(mS2[h0 + kCoreHeadOcsc0ControlOff] == 0U);
+    assert(mS2.count(h0 + kCoreHeadOcsc0CoeffC00Off) == 0U);
+    assert(mS2[kCoreMethSetWinInterlock] == 0x1U);
+    assert(mS2[kCoreMethUpdate] == 1U);
+
+    // Verify PostcompHeadCaps reader & NVC370_CTRL_CMD_GET_CHANNEL_INFO RPC ABI.
+    static_assert(kCtrlDispGetChannelInfo == 0xC3700104U, "GET_CHANNEL_INFO cmd");
+    static_assert(sizeof(NvC370GetChannelInfoParams) == 20U, "GET_CHANNEL_INFO size");
+    disp.regs[regFeSwPostcompHeadHdrCapA(0U)] = 0x00000210U; // OCSC0_PRESENT=0 (Tegra234 Orin)
+    disp.regs[regFeSwPostcompHeadHdrCapB(0U)] = kPostcompCapBOlutDirect | kPostcompCapBOlutSfcLoad;
+    const PostcompHeadCaps hc0 = readPostcompHeadCaps(makeOps(&disp), 0U, 0x3U);
+    assert(hc0.usable && !hc0.ocsc0Present && hc0.olutDirect && hc0.olutSfcLoad);
+    NvC370GetChannelInfoParams chnInfo = {};
+    chnInfo.channelClass = kNvClassCoreC67D;
+    chnInfo.channelInstance = 0U;
+    uint8_t chnRpc[128] = {};
+    const uint32_t chnRpcLen = buildGspRmControlRpc(chnRpc, sizeof(chnRpc), 0xC1D00001U, 0xC100C670U,
+                                                    kCtrlDispGetChannelInfo, &chnInfo, sizeof(chnInfo));
+    assert(chnRpcLen == sizeof(RpcMessageHeader) + sizeof(RpcGspRmControlHeader) + 20U);
+
+    // Verify RpcDisplayModesetEvent parser & SET_IMP_INIT_INFO RPC builder.
+    uint8_t rpcBuf[1024] = {};
+    Nv2080DispSetImpInitInfoParams imp = {};
+    imp.numDramChannels = kTegra234OrinDramChannels;
+    const uint32_t impRpcLen = buildGspRmControlRpc(rpcBuf, sizeof(rpcBuf), 0xC1D00001U, 0xC1002080U,
+                                                    kCtrlDispSetImpInitInfo, &imp, sizeof(imp));
+    assert(impRpcLen == sizeof(RpcMessageHeader) + sizeof(RpcGspRmControlHeader) + 492U);
+
+    uint8_t evtBuf[64] = {};
+    auto *eh = reinterpret_cast<RpcMessageHeader *>(evtBuf);
+    eh->signature = kRpcSignatureValid;
+    eh->function  = kRpcEvtDisplayModeset;
+    eh->length    = sizeof(RpcMessageHeader) + sizeof(RpcDisplayModesetEvent);
+    auto *ep = reinterpret_cast<RpcDisplayModesetEvent *>(evtBuf + sizeof(RpcMessageHeader));
+    ep->bModesetStart = 1U;
+    ep->minRequiredIsoBandwidthKbps = 995328U;
+    ep->minRequiredFloorBandwidthKbps = 2400000U;
+    RpcDisplayModesetEvent parsedMs = {};
+    assert(parseDisplayModesetEvent(evtBuf, eh->length, &parsedMs));
+    assert(parsedMs.bModesetStart == 1U &&
+           parsedMs.minRequiredIsoBandwidthKbps == 995328U &&
+           parsedMs.minRequiredFloorBandwidthKbps == 2400000U);
+}
+
 } // namespace
 
 int main() {
@@ -650,6 +1064,7 @@ int main() {
     testDceHspIvcAndRmRpcProtocol();
     testDceScanlineVblankPll();
     testStage2InstMemAndNvc67ePushbuffer();
-    std::printf("test_display_nvdisplay: ALL 9 SUITES PASS\n");
+    testPhase4MultiLayerYuvAndCoreActivation();
+    std::printf("test_display_nvdisplay: ALL 10 SUITES PASS\n");
     return 0;
 }

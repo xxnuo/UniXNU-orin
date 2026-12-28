@@ -22,6 +22,12 @@
 //                                auto-rolls back on any SMMU GFSR/CB FSR fault).
 //   orin-disp-flush=0            (default 0) Re-enable per-flip flush_dcache64 inside
 //                                stage2BackendPresent (skipped on dma-coherent Tegra234).
+//   orin-disp-layers=<1..4>      (default 1) Opt-in Phase 4 NVDisplay NVC67E+NVC67B hardware
+//                                multi-layer & YUV (NV12/P010) overlay window cap.
+//                                Default 1 keeps single-window win0 BYPASS_ENABLE fast path
+//                                and DCE R5 VBlank rock-solid; set 2..4 to opt in.
+//   orin-disp-pq=0               (default 1) Disable SMPTE ST 2084 PQ EOTF ILUT direct
+//                                scanout so WindowServer tone-maps HDR10 via Metal.
 //
 // Included by OrinLegacyDisplayProbe.cpp so zero build-script changes are required.
 #pragma once
@@ -73,7 +79,14 @@ volatile uint32_t orin_disp_vblank_armed_now = 0;
 volatile uint64_t orin_disp_stage2_flips = 0;
 volatile uint64_t orin_disp_stage2_noncontig = 0;
 volatile uint32_t orin_disp_stage2_smmu = 0;
+volatile uint32_t orin_disp_active_max_layers = 1;
+volatile uint64_t orin_disp_multilayer_flips = 0;
+volatile uint64_t orin_disp_yuv_flips = 0;
+extern NativeDpuBackendOps gOrinDpuBackendOps;
 }
+
+extern "C" void orin_configure_dpu_backend_v2(void *ctx, bool multiLayerActive,
+                                              uint32_t maxLayers, bool hwCursorReady);
 
 namespace orin_disp_drv {
 
@@ -181,8 +194,14 @@ struct OrinDisplayState {
     uint32_t dceRmDispCommon = 0xC1000073U;
     uint32_t dceRmRgLineCb = 0xC1000092U;
     uint32_t dceActiveHead = 0U;
-    uint8_t dceEvtBuf[512] = {};
+    uint8_t dceEvtBuf[orin_dce::kRmNotifyFsize] = {};
     uint8_t dceRpcBuf[4096] = {};
+    volatile uint32_t dceModesetEvents = 0U;
+    uint32_t lastModesetIsoKbps = 0U;
+    uint32_t lastModesetFloorKbps = 0U;
+    volatile uint32_t dceFirstTimeoutDumped = 0U;
+    uint8_t validWinHeadMask[32] = {};
+    bool hasValidWinHeadMask = false;
     orin_dce::DceScanlineVblankPll dceVblankPll;
     orin_dce::WinLineVblankPll winLineVblankPll;
     uint32_t stage2LoadvLine = 16U;
@@ -207,6 +226,13 @@ struct OrinDisplayState {
     uint32_t flipMode = 0U;        // orin-disp-flip: 0=off, 1=live zero-copy, 2=self-flip probe only
     uint32_t cursorMode = 0U;      // orin-hw-cursor: 0=off, 1=allocate & enable NVC67A cursor PIO
     uint32_t smmuMode = 0U;        // orin-disp-smmu: 0=off (contig bypass), 1=opt-in smmu_iso S1
+    uint32_t requestedMaxLayers = 1U; // orin-disp-layers: 1..4 (default 1; opt-in 2..4 for Phase 4 multi-layer)
+    uint32_t activeMaxLayers = 1U;
+    uint32_t pqIlutMode = 1U;      // orin-disp-pq: 1=enable EotfPQ512 ILUT for HDR10 PQ, 0=Metal EDR
+    char phase4Diag[256] = {};
+    uint32_t lastMlRpcRes = 0U;
+    bool coreChannelReady = false;
+    bool multiLayerActive = false;
     bool stage2SmmuActive = false;
     uint32_t smmuSlot = 0xFFFFFFFFU;
     uint32_t smmuCb = 0xFFFFFFFFU;
@@ -223,16 +249,22 @@ struct OrinDisplayState {
     IOBufferMemoryDescriptor *smmuL2SlotsDesc = nullptr;
     IOBufferMemoryDescriptor *smmuL2BootDesc = nullptr;
     IOBufferMemoryDescriptor *smmuL3Desc = nullptr;
+    IOBufferMemoryDescriptor *smmuL3LutDesc = nullptr;
     uint64_t *smmuL0Virt = nullptr;
     uint64_t *smmuL1Virt = nullptr;
     uint64_t *smmuL2SlotsVirt = nullptr;
     uint64_t *smmuL2BootVirt = nullptr;
     uint64_t *smmuL3Virt = nullptr;
+    uint64_t *smmuL3LutVirt = nullptr;
     uint64_t smmuL0Phys = 0ULL;
     uint64_t smmuL1Phys = 0ULL;
     uint64_t smmuL2SlotsPhys = 0ULL;
     uint64_t smmuL2BootPhys = 0ULL;
     uint64_t smmuL3Phys = 0ULL;
+    uint64_t smmuL3LutPhys = 0ULL;
+    IOBufferMemoryDescriptor *lutDesc = nullptr;
+    uint8_t *lutVirt = nullptr;
+    uint64_t lutPhys = 0ULL;
     uint64_t bootFbPhys = 0ULL;
     uint64_t bootFbBytes = 0ULL;
     uint64_t bootFbStride = 0ULL;
@@ -253,9 +285,37 @@ struct OrinDisplayState {
     IOBufferMemoryDescriptor *corePbDesc = nullptr;
     uint8_t *corePbVirt = nullptr;
     uint64_t corePbPhys = 0ULL;
+    orin_dce::Nvc67ePushbuffer corePb;
     orin_dce::Nvc67ePushbuffer win0Pb;
     orin_dce::Nvc67eWinTemplate win0Tpl;
     bool win0AssySeeded = false;
+    // Phase 4: Per-window NVC67E (win[0..3]) & NVC67B (winImm[0..3]) multi-layer overlay state
+    IOBufferMemoryDescriptor *winPbDesc[kOverlayWindows] = {};
+    uint8_t *winPbVirt[kOverlayWindows] = {};
+    uint64_t winPbPhys[kOverlayWindows] = {};
+    orin_dce::Nvc67ePushbuffer winPb[kOverlayWindows] = {};
+    IOBufferMemoryDescriptor *winImmPbDesc[kOverlayWindows] = {};
+    uint8_t *winImmPbVirt[kOverlayWindows] = {};
+    uint64_t winImmPbPhys[kOverlayWindows] = {};
+    orin_dce::Nvc67ePushbuffer winImmPb[kOverlayWindows] = {};
+    PrecompWinCaps winCaps[kOverlayWindows] = {};
+    PostcompHeadCaps postcompHeadCaps = {};
+    bool supportsHvFlip = false;
+    uint32_t winHwIdx[kOverlayWindows] = {0U, 1U, 2U, 3U};
+    bool winReady[kOverlayWindows] = {};
+    bool winImmReady[kOverlayWindows] = {};
+    bool winEnabled[kOverlayWindows] = {};
+    bool winImmSeeded[kOverlayWindows] = {};
+    uint32_t winImmPointOut[kOverlayWindows] = {};
+    orin_dce::Nvc67eMultiWinConfig curWinCfg[kOverlayWindows] = {};
+    uint32_t lastWinPut[kOverlayWindows] = {};
+    uint32_t lastWinImmPut[kOverlayWindows] = {};
+    uint32_t curDesktopBgArgb = 0xFF000000U;
+    uint32_t lastCorePut = 0U;
+    bool lastCoreTouched = false;
+    uint32_t lastTouchedWinMask = 1U;
+    uint32_t lastTouchedImmMask = 0U;
+    uint32_t lastNotifWin = 0U;
     uint32_t dceRmDisplay = 0xC100C670U;
     uint32_t dceRmCore = 0xC100C67DU;
     uint32_t dceRmWin0 = 0xC100C67EU;
@@ -290,7 +350,7 @@ struct OrinDisplayState {
         uint32_t instOff = 0U;
         bool valid = false;
     };
-    ScanoutSlot scanoutSlots[4] = {};
+    ScanoutSlot scanoutSlots[kScanoutSlots] = {};
     NativeDpuBackendOps backendOps = {};
 
     VblankController vb;
@@ -510,10 +570,13 @@ static inline void dceInvChRx(const orin_dce::TegraIvcChannel &ch) {
 
 static inline void dceDrainRmNotify(OrinDisplayState *st, uint64_t ts) {
     uint32_t evtLen = 0U;
+    bool drainedAny = false;
     dceInvChRx(st->dceRmNotifyCh);
     while (st->dceRmNotifyCh.readFrame(st->dceEvtBuf, sizeof(st->dceEvtBuf), &evtLen)) {
+        drainedAny = true;
         dceFlushChTx(st->dceRmNotifyCh);
         orin_dce::RpcRgLineIntrEvent ev = {};
+        orin_dce::RpcDisplayModesetEvent msEv = {};
         if (orin_dce::parseRgLineIntrEvent(st->dceEvtBuf, evtLen, &ev)) {
             __atomic_store_n(&orin_disp_vblank_last_abs, ts, __ATOMIC_RELEASE);
             const uint64_t n = __atomic_fetch_add(&orin_disp_vblank_irqs, 1ULL, __ATOMIC_RELAXED) + 1ULL;
@@ -530,9 +593,29 @@ static inline void dceDrainRmNotify(OrinDisplayState *st, uint64_t ts) {
             if (cb && __atomic_load_n(&st->armed, __ATOMIC_ACQUIRE) != 0U) {
                 cb(cbCtx);
             }
+        } else if (orin_dce::parseDisplayModesetEvent(st->dceEvtBuf, evtLen, &msEv)) {
+            const uint32_t cnt = __atomic_fetch_add(&st->dceModesetEvents, 1U, __ATOMIC_RELAXED) + 1U;
+            st->lastModesetIsoKbps = msEv.minRequiredIsoBandwidthKbps;
+            st->lastModesetFloorKbps = msEv.minRequiredFloorBandwidthKbps;
+            if (cnt <= 8U) {
+                IOLog("orin-disp: DCE RM_NOTIFY MODESET #%u %s isoBw=%ukBps floorBw=%ukBps\n",
+                      cnt, msEv.bModesetStart ? "START" : "END",
+                      msEv.minRequiredIsoBandwidthKbps, msEv.minRequiredFloorBandwidthKbps);
+            }
+        }
+    }
+    if (drainedAny && st->dceHspMmio.base) {
+        const uint32_t sm2 = mmioRead32(&st->dceHspMmio, orin_dce::hspSmOff(orin_dce::kMboxToDceRmEventNotify));
+        if ((sm2 & orin_dce::kMboxTagBit) == 0U) {
+            mmioBarrier(nullptr);
+            mmioWrite32(&st->dceHspMmio, orin_dce::hspSmOff(orin_dce::kMboxToDceRmEventNotify), orin_dce::kMboxTagBit);
+            mmioBarrier(nullptr);
         }
     }
 }
+
+static void dceDumpTraceLog(OrinDisplayState &st, const char *tag);
+static void dumpDceAndFeDiag(OrinDisplayState &st, const char *tag);
 
 static void orinDceHspIsr(void *ctx) {
     auto *st = static_cast<OrinDisplayState *>(ctx);
@@ -702,6 +785,14 @@ static bool dceRmRpcSync(OrinDisplayState &st, uint8_t *buf, uint32_t txLen,
         }
         uint32_t dummy = 0U;
         (void)dceWaitRxMbox(st, orin_dce::kMboxFromDceRm, &dummy, 10U);
+        if (st.dceRmNotifyCh.rxBase) {
+            const uint32_t evRaw = mmioRead32(&st.dceHspMmio, orin_dce::hspSmOff(orin_dce::kMboxFromDceRmEvent));
+            if ((evRaw & orin_dce::kMboxTagBit) != 0U) {
+                mmioWrite32(&st.dceHspMmio, orin_dce::hspSmOff(orin_dce::kMboxFromDceRmEvent), 0U);
+                mmioBarrier(nullptr);
+            }
+            dceDrainRmNotify(&st, mach_absolute_time());
+        }
     }
     const auto *rxW = reinterpret_cast<const volatile uint32_t *>(
         st.dceDispRmCh.rxBase + sizeof(orin_dce::TegraIvcHeader));
@@ -713,6 +804,9 @@ static bool dceRmRpcSync(OrinDisplayState &st, uint8_t *buf, uint32_t txLen,
           mmioRead32(&st.dceHspMmio, orin_dce::hspSmOff(orin_dce::kMboxIrq)),
           static_cast<unsigned long long>(__atomic_load_n(&st.dceHspIrqCount, __ATOMIC_RELAXED)),
           rxW[0], rxW[1], rxW[2], rxW[3]);
+    if (__atomic_exchange_n(&st.dceFirstTimeoutDumped, 1U, __ATOMIC_ACQ_REL) == 0U) {
+        dumpDceAndFeDiag(st, "disprm_timeout");
+    }
     return false;
 }
 
@@ -754,6 +848,126 @@ static void dceDumpTraceLog(OrinDisplayState &st, const char *tag) {
             IOLog("orin-disp:   dce-r5: %s\n", line);
         }
     }
+}
+
+// Firewall-safe NVDisplay FE_SW + UDISP + SMMU + DCE R5 channel status & trace dump.
+// CRITICAL: Direct CCPLEX MMIO reads stay strictly >= 0x30000; privileged FE_CHNSTATUS_CORE
+// (0x610630) and FE_CHNSTATUS_WIN(0) (0x610664) are queried safely via DCE R5 Physical RM
+// RPC NVC370_CTRL_CMD_GET_CHANNEL_INFO (0xc3700104) on st.dceRmDisplay.
+static void dumpDceAndFeDiag(OrinDisplayState &st, const char *tag) {
+    if (st.dispMmio.base) {
+        const uint32_t h = (st.dceActiveHead < kMaxHeads) ? st.dceActiveHead : 0U;
+        const uint32_t ah = coreHeadBase(h);
+        const uint32_t cPut    = mmioRead32(&st.dispMmio, kUdispCoreAssy + kCoreMethPut);
+        const uint32_t cGet    = mmioRead32(&st.dispMmio, kUdispCoreAssy + kCoreMethGet);
+        const uint32_t cRgLine = mmioRead32(&st.dispMmio, kUdispCoreAssy + coreGetRgScanLine(h));
+        const uint32_t cAsyWi  = mmioRead32(&st.dispMmio, kUdispCoreAssy + kCoreMethSetWinInterlock);
+        const uint32_t cArmWi  = mmioRead32(&st.dispMmio, kUdispCoreArmed + kCoreMethSetWinInterlock);
+        const uint32_t cAsyHu  = mmioRead32(&st.dispMmio, kUdispCoreAssy + ah + kCoreHeadUsageBoundsOff);
+        const uint32_t cArmHu  = mmioRead32(&st.dispMmio, kUdispCoreArmed + ah + kCoreHeadUsageBoundsOff);
+        const uint32_t cAsyOl  = mmioRead32(&st.dispMmio, kUdispCoreAssy + ah + kCoreHeadCtxDmaOlutOff);
+        const uint32_t cArmOl  = mmioRead32(&st.dispMmio, kUdispCoreArmed + ah + kCoreHeadCtxDmaOlutOff);
+        const uint32_t cArmOc  = mmioRead32(&st.dispMmio, kUdispCoreArmed + ah + kCoreHeadOcsc0ControlOff);
+        IOLog("orin-disp: FE_DIAG[%s] core(put=0x%x get=0x%x rgLine=0x%x wIlock=0x%x/0x%x hUse=0x%x/0x%x olut=0x%x/0x%x ocsc0=0x%x) msEv=%u(%u/%u)\n",
+              tag, cPut, cGet, cRgLine, cAsyWi, cArmWi, cAsyHu, cArmHu, cAsyOl, cArmOl, cArmOc,
+              static_cast<unsigned>(__atomic_load_n(&st.dceModesetEvents, __ATOMIC_RELAXED)),
+              st.lastModesetIsoKbps, st.lastModesetFloorKbps);
+        IOLog("orin-disp:   feSwCaps ihub=0x%x/0x%x postHead%u=0x%x/0x%x/0x%x winCapA=0x%x/0x%x/0x%x winCapB=0x%x/0x%x/0x%x\n",
+              mmioRead32(&st.dispMmio, kRegFeSwIhubCommonCapA),
+              mmioRead32(&st.dispMmio, kRegFeSwIhubCommonCapC),
+              h,
+              mmioRead32(&st.dispMmio, regFeSwPostcompHeadHdrCapA(h)),
+              mmioRead32(&st.dispMmio, regFeSwPostcompHeadHdrCapB(h)),
+              mmioRead32(&st.dispMmio, regFeSwPostcompHeadHdrCapC(h)),
+              mmioRead32(&st.dispMmio, regFeSwPrecompWinPipeHdrCapA(st.winHwIdx[0])),
+              mmioRead32(&st.dispMmio, regFeSwPrecompWinPipeHdrCapA(st.winHwIdx[1])),
+              mmioRead32(&st.dispMmio, regFeSwPrecompWinPipeHdrCapA(st.winHwIdx[2])),
+              mmioRead32(&st.dispMmio, regFeSwPrecompWinPipeHdrCapB(st.winHwIdx[0])),
+              mmioRead32(&st.dispMmio, regFeSwPrecompWinPipeHdrCapB(st.winHwIdx[1])),
+              mmioRead32(&st.dispMmio, regFeSwPrecompWinPipeHdrCapB(st.winHwIdx[2])));
+        IOLog("orin-disp:   coreWin owner(asy=%x/%x/%x/%x arm=%x/%x/%x/%x) uBounds(asy=0x%x/0x%x/0x%x arm=0x%x/0x%x/0x%x)\n",
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + coreWinSetControl(0U)) & 0xFU,
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + coreWinSetControl(1U)) & 0xFU,
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + coreWinSetControl(2U)) & 0xFU,
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + coreWinSetControl(3U)) & 0xFU,
+              mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetControl(0U)) & 0xFU,
+              mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetControl(1U)) & 0xFU,
+              mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetControl(2U)) & 0xFU,
+              mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetControl(3U)) & 0xFU,
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + coreWinSetUsageBounds(0U)),
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + coreWinSetUsageBounds(1U)),
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + coreWinSetUsageBounds(2U)),
+              mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetUsageBounds(0U)),
+              mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetUsageBounds(1U)),
+              mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetUsageBounds(2U)));
+        const uint32_t w0Asy = udispWinAssy(0U);
+        const uint32_t w0Arm = udispWinArmed(0U);
+        const uint32_t gfsr  = (st.stage2SmmuActive && st.smmuIsoMmio.base) ? mmioRead32(&st.smmuIsoMmio, kSmmuGfsr) : 0U;
+        const uint32_t cbFsr = (st.stage2SmmuActive && st.smmuIsoMmio.base) ? mmioRead32(&st.smmuIsoMmio, st.smmuCbOff + kSmmuCbFsr) : 0U;
+        IOLog("orin-disp:   win0(put=0x%x get=0x%x line=0x%x iso=0x%x/0x%x ilut=0x%x/0x%x comp=0x%x/0x%x ilock=0x%x/0x%x wIlock=0x%x/0x%x) smmu(gfsr=0x%x fsr=0x%x)\n",
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethPut),
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethGet),
+              mmioRead32(&st.dispMmio, w0Asy + orin_dce::kNvc67eGetLine),
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethSetCtxDmaIso0),
+              mmioRead32(&st.dispMmio, w0Arm + kWinMethSetCtxDmaIso0),
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethSetCtxDmaIlut),
+              mmioRead32(&st.dispMmio, w0Arm + kWinMethSetCtxDmaIlut),
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethSetCompControl),
+              mmioRead32(&st.dispMmio, w0Arm + kWinMethSetCompControl),
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethSetInterlock),
+              mmioRead32(&st.dispMmio, w0Arm + kWinMethSetInterlock),
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethSetWinInterlock),
+              mmioRead32(&st.dispMmio, w0Arm + kWinMethSetWinInterlock),
+              gfsr, cbFsr);
+        IOLog("orin-disp:   assyDetail core(deskAR=0x%x ocsc0=0x%x olutCtl=0x%x olutCtx=0x%x) win0(notif=0x%x/0x%x sz=0x%x par=0x%x pln0=0x%x fmt0=0x%x)\n",
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + ah + kCoreHeadDesktopAlphaRed),
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + ah + kCoreHeadOcsc0ControlOff),
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + ah + kCoreHeadOlutControlOff),
+              mmioRead32(&st.dispMmio, kUdispCoreAssy + ah + kCoreHeadCtxDmaOlutOff),
+              mmioRead32(&st.dispMmio, w0Asy + orin_dce::kNvc67eSetCtxDmaNotif),
+              mmioRead32(&st.dispMmio, w0Asy + orin_dce::kNvc67eSetNotifControl),
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethSetSize),
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethSetParams),
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethSetPlanarStor0),
+              mmioRead32(&st.dispMmio, w0Asy + kWinMethSetFmtCoeffC00));
+    }
+    const bool skipRpc = (tag && tag[0] == 'd' && tag[1] == 'i' && tag[2] == 's');
+    if (!skipRpc && st.dceHspMmio.base && st.dceDispRmCh.synced && st.dceRmClient != 0U) {
+        const uint32_t savedDumped = __atomic_exchange_n(&st.dceFirstTimeoutDumped, 1U, __ATOMIC_ACQ_REL);
+        auto queryChn = [&](uint32_t chClass, uint32_t chInst,
+                            uint32_t *outRes, uint32_t *outState, uint32_t *outDbg) -> bool {
+            uint8_t chnBuf[256] = {};
+            orin_dce::NvC370GetChannelInfoParams ci = {};
+            ci.channelClass    = chClass;
+            ci.channelInstance = chInst;
+            uint32_t rxLen = 0U;
+            const uint32_t txLen = orin_dce::buildGspRmControlRpc(
+                chnBuf, sizeof(chnBuf), st.dceRmClient, st.dceRmDisplay,
+                orin_dce::kCtrlDispGetChannelInfo, &ci, sizeof(ci));
+            const bool ok = dceRmRpcSync(st, chnBuf, txLen, sizeof(chnBuf), &rxLen, 200U);
+            *outRes = reinterpret_cast<const orin_dce::RpcMessageHeader *>(chnBuf)->rpcResult;
+            if (ok && rxLen >= sizeof(orin_dce::RpcMessageHeader) + sizeof(orin_dce::RpcGspRmControlHeader) + sizeof(ci)) {
+                __builtin_memcpy(&ci, chnBuf + sizeof(orin_dce::RpcMessageHeader) + sizeof(orin_dce::RpcGspRmControlHeader), sizeof(ci));
+                *outState = ci.channelState;
+                *outDbg   = ci.isChannelInDebugMode;
+                return true;
+            }
+            *outState = 0U;
+            *outDbg   = 0U;
+            return false;
+        };
+        uint32_t cRes = 0U, cSt = 0U, cDbg = 0U;
+        uint32_t wRes = 0U, wSt = 0U, wDbg = 0U;
+        const bool cOk = queryChn(orin_dce::kNvClassCoreC67D, 0U, &cRes, &cSt, &cDbg);
+        const bool wOk = queryChn(orin_dce::kNvClassWinC67E, st.winHwIdx[0], &wRes, &wSt, &wDbg);
+        if (savedDumped == 0U) {
+            __atomic_store_n(&st.dceFirstTimeoutDumped, 0U, __ATOMIC_RELEASE);
+        }
+        IOLog("orin-disp:   chnInfo(0xc3700104) core(ok=%u res=0x%x state=0x%x dbg=%u) win%u(ok=%u res=0x%x state=0x%x dbg=%u)\n",
+              cOk ? 1U : 0U, cRes, cSt, cDbg,
+              st.winHwIdx[0], wOk ? 1U : 0U, wRes, wSt, wDbg);
+    }
+    dceDumpTraceLog(st, tag);
 }
 
 static bool dceReadScanline(OrinDisplayState &st, uint32_t head, uint32_t *outLine) {
@@ -945,14 +1159,20 @@ static void orinDispDceVblankThread(void *arg, wait_result_t) {
     }
 }
 
-static constexpr uint32_t kStage2BootCtxHandle  = 0xD000B000U;
-static constexpr uint32_t kStage2BootInstOff    = 0x2020U; // 0x2000 reserved as NULL (disp_inst_mem.c:130)
-static constexpr uint32_t kStage2SlotCtxBase    = 0xD0001000U;
-static constexpr uint32_t kStage2SlotInstBase   = 0x2060U;
-static constexpr uint32_t kStage2NotifCtxHandle = 0xD000B002U;
-static constexpr uint32_t kStage2NotifInstOff   = 0x2100U;
-// Contract with UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h: kCapHwCursor = 1ULL << 13.
-static constexpr uint64_t kOrinCapHwCursor     = 1ULL << 13;
+static constexpr uint32_t kStage2BootCtxHandle    = 0xD000B000U;
+static constexpr uint32_t kStage2BootInstOff      = 0x2020U; // 0x2000 reserved as NULL (disp_inst_mem.c:130)
+static constexpr uint32_t kStage2SlotCtxBase      = 0xD0001000U;
+static constexpr uint32_t kStage2SlotInstBase     = 0x2060U; // 12 slots: 0x2060..0x21DF
+static constexpr uint32_t kStage2NotifCtxHandle   = 0xD000B002U;
+static constexpr uint32_t kStage2NotifInstOff     = 0x2200U;
+static constexpr uint32_t kStage2IlutSdrCtxHandle = 0xD000B010U;
+static constexpr uint32_t kStage2IlutSdrInstOff   = 0x2220U;
+static constexpr uint32_t kStage2IlutPqCtxHandle  = 0xD000B011U;
+static constexpr uint32_t kStage2IlutPqInstOff    = 0x2240U;
+static constexpr uint32_t kStage2OlutCtxHandle    = 0xD000B012U;
+static constexpr uint32_t kStage2OlutInstOff      = 0x2260U;
+static_assert(kStage2SlotInstBase + kScanoutSlots * orin_dce::kDispCtxDmaStrideBytes <= kStage2NotifInstOff,
+              "DISP_INST_MEM scanout slots overlap notifier/LUT descriptors");
 
 template <typename Ops>
 static inline auto stage2AssignMoveCursor(Ops *ops, bool (*fn)(int32_t, int32_t, bool), int)
@@ -1094,6 +1314,19 @@ static void releaseSmmuTables(OrinDisplayState &st) {
     freeOne(st.smmuL2SlotsDesc, st.smmuL2SlotsVirt, st.smmuL2SlotsPhys);
     freeOne(st.smmuL2BootDesc, st.smmuL2BootVirt, st.smmuL2BootPhys);
     freeOne(st.smmuL3Desc, st.smmuL3Virt, st.smmuL3Phys);
+    freeOne(st.smmuL3LutDesc, st.smmuL3LutVirt, st.smmuL3LutPhys);
+}
+
+static bool ensureStage2LutBuffer(OrinDisplayState &st) {
+    if (st.lutVirt && st.lutPhys) return true;
+    uint64_t *virt64 = nullptr;
+    if (!allocSmmuTablePage(&st.lutDesc, &virt64, &st.lutPhys, kLutTotalBytes)) {
+        return false;
+    }
+    st.lutVirt = reinterpret_cast<uint8_t *>(virt64);
+    buildAllDisplayLuts(st.lutVirt);
+    dmaCleanPoC(st.lutVirt, kLutTotalBytes);
+    return true;
 }
 
 static bool initStage2SmmuIso(OrinDisplayState &st) {
@@ -1184,6 +1417,14 @@ static bool initStage2SmmuIso(OrinDisplayState &st) {
     }
 
     const size_t l3Bytes = static_cast<size_t>(kScanoutSlots) * kScanoutSlotMaxPages * sizeof(uint64_t);
+    const bool wantLutMap = (st.requestedMaxLayers >= 2U);
+    if (wantLutMap && (!ensureStage2LutBuffer(st) ||
+                       !allocSmmuTablePage(&st.smmuL3LutDesc, &st.smmuL3LutVirt, &st.smmuL3LutPhys, 4096U))) {
+        IOLog("orin-disp: Stage2 smmu_iso LUT buffer/L3 alloc failed\n");
+        releaseSmmuTables(st);
+        st.smmuIsoMmio.unmap();
+        return false;
+    }
     if (!allocSmmuTablePage(&st.smmuL0Desc, &st.smmuL0Virt, &st.smmuL0Phys, 4096U) ||
         !allocSmmuTablePage(&st.smmuL1Desc, &st.smmuL1Virt, &st.smmuL1Phys, 4096U) ||
         !allocSmmuTablePage(&st.smmuL2SlotsDesc, &st.smmuL2SlotsVirt, &st.smmuL2SlotsPhys, 4096U) ||
@@ -1198,7 +1439,10 @@ static bool initStage2SmmuIso(OrinDisplayState &st) {
                               st.smmuL2SlotsVirt, st.smmuL2SlotsPhys,
                               st.smmuL2BootVirt, st.smmuL2BootPhys,
                               st.smmuL3Virt, st.smmuL3Phys,
-                              st.bootFbPhys, st.bootFbBytes)) {
+                              st.bootFbPhys, st.bootFbBytes,
+                              st.smmuL3LutVirt, st.smmuL3LutPhys,
+                              st.smmuL3LutVirt ? st.lutPhys : 0ULL,
+                              st.smmuL3LutVirt ? kLutPages : 0U)) {
         IOLog("orin-disp: Stage2 smmu_iso table build rejected bootFb=0x%llx+%llx\n",
               static_cast<unsigned long long>(st.bootFbPhys),
               static_cast<unsigned long long>(st.bootFbBytes));
@@ -1214,6 +1458,7 @@ static bool initStage2SmmuIso(OrinDisplayState &st) {
     dmaCleanPoC(st.smmuL2SlotsVirt, 4096U);
     dmaCleanPoC(st.smmuL2BootVirt, 4096U);
     dmaCleanPoC(st.smmuL3Virt, l3Bytes);
+    if (st.smmuL3LutVirt) dmaCleanPoC(st.smmuL3LutVirt, 4096U);
 
     st.smmuSlot = freeSlot;
     st.smmuCb = freeCb;
@@ -1400,41 +1645,298 @@ static bool stage2SubmitWin0Flip(OrinDisplayState &st, uint32_t hCtxDma, uint32_
     return true;
 }
 
+static bool orinNvdisplayPresentLayers(OrinDisplayState &st,
+                                       const native_dpu::LayerDesc *layers,
+                                       uint32_t layerCount,
+                                       uint32_t backgroundArgb,
+                                       bool fastFlip,
+                                       uint64_t *outLatchHint);
+
 static bool stage2BackendStart(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     auto *st = static_cast<OrinDisplayState *>(ctx);
     if (!st || !st->stage2FlipActive) return false;
-    IOLog("orin-disp: Stage2 NativeDpuBackend started (%ux%u@%uHz, zero-copy win0 ready)\n",
-          width, height, hz);
+    IOLog("orin-disp: Stage2 NativeDpuBackend started (%ux%u@%uHz, multi=%u maxLayers=%u)\n",
+          width, height, hz, st->multiLayerActive ? 1U : 0U, st->activeMaxLayers);
     return true;
 }
 
 static void stage2BackendStop(void *ctx) {
     auto *st = static_cast<OrinDisplayState *>(ctx);
     if (!st || !st->stage2Win0Ready) return;
+    if (st->multiLayerActive) {
+        (void)orinNvdisplayPresentLayers(*st, nullptr, 0U, 0xFF000000U, false, nullptr);
+        return;
+    }
     if (st->bootFbStride >= 64U) {
         stage2SubmitWin0Flip(*st, kStage2BootCtxHandle, static_cast<uint32_t>(st->bootFbStride), true);
     }
 }
 
-static bool stage2BackendCanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
-    auto *st = static_cast<OrinDisplayState *>(ctx);
-    if (!st || !st->stage2FlipActive || !layers || layerCount != 1U) return false;
-    const auto &l = layers[0];
+static bool stage2MapLayerFormat(const OrinDisplayState &st,
+                                 const native_dpu::LayerDesc &l,
+                                 uint32_t *outParams,
+                                 uint32_t *outBpp,
+                                 bool *outIsYuv,
+                                 bool *outTenBit,
+                                 bool *outFullRange,
+                                 bool *outIsFp16,
+                                 bool *outUsePqIlut) {
+    bool isYuv = false, tenBit = false, fullRange = false, isFp16 = false, usePq = false;
+    uint32_t params = 0U, bpp = 4U;
+
+    switch (l.format) {
+        case native_dpu::kFmtBgra8:
+        case 0x26424741U: // '&BGA' uncompressed single-plane BGRA
+            if (l.transfer != 0U) return false;
+            params = kWinFmtA8R8G8B8;
+            bpp = 4U;
+            break;
+        case native_dpu::kFmtL10r:
+            if (l.transfer == 2U) {
+                if (st.pqIlutMode == 0U) return false;
+                usePq = true;
+            } else if (l.transfer != 0U) {
+                return false;
+            }
+            params = kWinFmtA2R10G10B10;
+            bpp = 4U;
+            tenBit = true;
+            break;
+        case native_dpu::kFmtRgba16f:
+            if (l.transfer != 0U && l.transfer != 1U) return false;
+            params = kWinFmtRf16Gf16Bf16Af16;
+            bpp = 8U;
+            isFp16 = true;
+            break;
+        case native_dpu::kFmtNv12Video:
+        case native_dpu::kFmtNv12Full:
+            if (l.transfer == 2U) {
+                if (st.pqIlutMode == 0U) return false;
+                usePq = true;
+            } else if (l.transfer != 0U) {
+                return false;
+            }
+            isYuv = true;
+            tenBit = false;
+            fullRange = (l.format == native_dpu::kFmtNv12Full) || l.video.fullRange;
+            params = kWinParamsNv12; // 0x00080038 (Y8___V8U8_N420 | SWAP_UV)
+            bpp = 1U;
+            break;
+        case native_dpu::kFmtP010Video:
+        case native_dpu::kFmtP010Full:
+            if (l.transfer == 2U) {
+                if (st.pqIlutMode == 0U) return false;
+                usePq = true;
+            } else if (l.transfer != 0U) {
+                return false;
+            }
+            isYuv = true;
+            tenBit = true;
+            fullRange = (l.format == native_dpu::kFmtP010Full) || l.video.fullRange;
+            params = kWinParamsP010; // 0x00080058 (Y10___V10U10_N420 | SWAP_UV)
+            bpp = 2U;
+            break;
+        default:
+            return false;
+    }
+
+    if (outParams) *outParams = params;
+    if (outBpp) *outBpp = bpp;
+    if (outIsYuv) *outIsYuv = isYuv;
+    if (outTenBit) *outTenBit = tenBit;
+    if (outFullRange) *outFullRange = fullRange;
+    if (outIsFp16) *outIsFp16 = isFp16;
+    if (outUsePqIlut) *outUsePqIlut = usePq;
+    return true;
+}
+
+static bool stage2ValidateMultiLayerOne(const OrinDisplayState &st,
+                                        uint32_t winIdx,
+                                        const native_dpu::LayerDesc &l,
+                                        bool requireMappedSlot,
+                                        uint32_t *outSlot,
+                                        orin_dce::Nvc67eMultiWinConfig *outCfg) {
+    if (winIdx >= st.activeMaxLayers || l.ubwc.active) return false;
+    const auto &wc = st.winCaps[winIdx];
+    if (!wc.usable) return false;
+
+    // Accept validateSwapMultiLayer dry-run synthetic placeholder IOVA (0x10000000 + l*0x01000000, pages==0)
+    // when !requireMappedSlot; require a live mapped scanout slot whenever pages > 0 or presenting.
     uint32_t slot = 0U;
-    const bool fmtOk = (l.active && !l.ubwc.active && l.format == native_dpu::kFmtBgra8);
-    const bool strideOk = ((l.stride & 63U) == 0U && l.stride != 0U && (l.stride >> 6) <= 0x1FFFU);
-    const bool iovaOk = stage2SlotFromIova(l.iova, &slot);
-    const bool validOk = iovaOk && st->scanoutSlots[slot].valid;
-    if (!fmtOk || !strideOk || !validOk) {
-        static uint32_t rejectLog = 0U;
-        if (rejectLog++ < 4U) {
-            IOLog("orin-disp: Stage2 canScanout reject #%u act=%u ubwc=%u fmt=0x%08x stride=%u iova=0x%08x slot=%u valid=%u\n",
-                  rejectLog, l.active ? 1U : 0U, l.ubwc.active ? 1U : 0U,
-                  l.format, l.stride, l.iova, slot, validOk ? 1U : 0U);
+    const bool isDryRun = (!requireMappedSlot && l.surface.pages == 0U &&
+                           l.iova >= 0x10000000U &&
+                           l.iova < 0x10000000U + native_dpu::kMaxLayers * 0x01000000U);
+    if (!isDryRun) {
+        if (!stage2SlotFromIova(l.iova, &slot) || !st.scanoutSlots[slot].valid) {
+            return false;
         }
+    }
+
+    uint32_t params = 0U, bpp = 4U;
+    bool isYuv = false, tenBit = false, fullRange = false, isFp16 = false, usePq = false;
+    if (!stage2MapLayerFormat(st, l, &params, &bpp, &isYuv, &tenBit, &fullRange, &isFp16, &usePq)) {
         return false;
     }
+
+    const auto &g = l.geom;
+    if (!g.sw || !g.sh || !g.dw || !g.dh) return false;
+    if (g.dx > st.width || g.dw > st.width - g.dx ||
+        g.dy > st.height || g.dh > st.height - g.dy) {
+        return false;
+    }
+    if (g.sx > 16384U || g.sw > 16384U - g.sx ||
+        g.sy > 16384U || g.sh > 16384U - g.sy) {
+        return false;
+    }
+
+    const bool isScaled = g.scaled();
+    bool useTaps5 = false;
+    if (isScaled) {
+        if (!wc.scalerPresent) return false;
+        // Hardware [1/4x, 4x] scaling bounds (per-window maxHDownscale / maxVDownscale from FE_SW caps).
+        if (g.dw > g.sw * 4U || g.dh > g.sh * 4U) return false;
+        if (g.sw > g.dw * wc.maxHDownscale || g.sh > g.dh * wc.maxVDownscale) return false;
+        useTaps5 = (g.sw > g.dw * 2U) || (g.sh > g.dh * 2U);
+        const uint32_t tapCap = useTaps5 ? wc.maxPixels5Tap : wc.maxPixels2Tap;
+        if (tapCap == 0U || g.sw > tapCap) return false;
+    } else if (wc.maxPixels2Tap > 0U && g.sw > wc.maxPixels2Tap) {
+        return false;
+    }
+
+    const uint32_t surfW = g.sx + g.sw;
+    const uint32_t surfH = g.sy + g.sh;
+    uint32_t pitch0 = 0U, pitch1 = 0U, off0 = 0U, off1 = 0U;
+    uint16_t matrix = 709U;
+
+    if (isYuv) {
+        if (!l.video.enabled()) return false;
+        if (((g.sx | g.sy | g.sw | g.sh) & 1U) != 0U) return false;
+        pitch0 = l.video.yPitch;
+        pitch1 = l.video.uvPitch;
+        off0   = l.video.yBase;
+        off1   = l.video.uvBase;
+        matrix = l.video.matrix;
+        // NVC67E requires 64B-aligned pitches and 256B-aligned plane base offsets (SET_OFFSET >> 8).
+        if (pitch0 == 0U || (pitch0 & 63U) != 0U || (pitch0 >> 6) > 0x1FFFU || pitch0 < surfW * bpp) {
+            return false;
+        }
+        if (pitch1 == 0U || (pitch1 & 63U) != 0U || (pitch1 >> 6) > 0x1FFFU || pitch1 < surfW * bpp) {
+            return false;
+        }
+        if (((off0 | off1) & 0xFFU) != 0U) return false;
+        if (matrix != 601U && matrix != 709U && matrix != 2020U) return false;
+        if (!isDryRun) {
+            const uint64_t slotBytes = st.scanoutSlots[slot].sizeBytes;
+            const uint64_t yNeed = static_cast<uint64_t>(surfH - 1U) * pitch0 + static_cast<uint64_t>(surfW) * bpp;
+            const uint64_t uvH = surfH >> 1;
+            const uint64_t uvNeed = static_cast<uint64_t>(uvH - 1U) * pitch1 + static_cast<uint64_t>(surfW) * bpp;
+            if (off0 >= slotBytes || yNeed > slotBytes - off0 ||
+                off1 >= slotBytes || uvNeed > slotBytes - off1) {
+                return false;
+            }
+        }
+    } else {
+        pitch0 = l.stride;
+        if (pitch0 == 0U || (pitch0 & 63U) != 0U || (pitch0 >> 6) > 0x1FFFU ||
+            static_cast<uint64_t>(pitch0) < static_cast<uint64_t>(surfW) * bpp) {
+            return false;
+        }
+        if (!isDryRun) {
+            const uint64_t slotBytes = st.scanoutSlots[slot].sizeBytes;
+            const uint64_t rgbNeed = static_cast<uint64_t>(surfH - 1U) * pitch0 + static_cast<uint64_t>(surfW) * bpp;
+            if (rgbNeed > slotBytes) return false;
+        }
+    }
+
+    if (outSlot) *outSlot = slot;
+    if (outCfg) {
+        orin_dce::Nvc67eMultiWinConfig cfg = {};
+        cfg.winIdx             = winIdx;
+        cfg.hCtxDmaIso         = isDryRun ? (kStage2SlotCtxBase + winIdx) : st.scanoutSlots[slot].ctxHandle;
+        cfg.isYuv420           = isYuv;
+        cfg.tenBit             = tenBit;
+        cfg.fullRange          = fullRange;
+        cfg.isFp16             = isFp16;
+        cfg.usePqIlut          = usePq;
+        cfg.opaqueBlend        = (winIdx == 0U) || isYuv;
+        cfg.useTaps5           = useTaps5;
+        cfg.enableScalingCsc   = isScaled && wc.csc0Present && wc.csc10Present && wc.csc11Present && wc.cscLutsPresent;
+        cfg.yuvMatrix          = matrix;
+        cfg.params             = params;
+        cfg.surfWidth          = surfW;
+        cfg.surfHeight         = surfH;
+        cfg.sx                 = g.sx;
+        cfg.sy                 = g.sy;
+        cfg.sw                 = g.sw;
+        cfg.sh                 = g.sh;
+        cfg.dw                 = g.dw;
+        cfg.dh                 = g.dh;
+        cfg.pitch0Bytes        = pitch0;
+        cfg.pitch1Bytes        = pitch1;
+        cfg.offset0Bytes       = off0;
+        cfg.offset1Bytes       = off1;
+        cfg.hIlutCtx           = isFp16 ? 0U : (usePq ? kStage2IlutPqCtxHandle : kStage2IlutSdrCtxHandle);
+        cfg.minPresentInterval = st.win0Mpi;
+        cfg.nonTearing         = true;
+        cfg.supportsHvFlip     = st.supportsHvFlip;
+        cfg.csc0Present        = wc.csc0Present;
+        cfg.cscLutsPresent     = wc.cscLutsPresent;
+        cfg.csc10Present       = wc.csc10Present;
+        cfg.csc11Present       = wc.csc11Present;
+        cfg.tmoPresent         = wc.tmoPresent;
+        *outCfg = cfg;
+    }
     return true;
+}
+
+static bool stage2BackendCanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
+    auto *st = static_cast<OrinDisplayState *>(ctx);
+    if (!st || !st->stage2FlipActive || !layers) return false;
+
+    // Single-layer fast path (orin-disp-layers=1): preserve exact existing win0 check.
+    if (!st->multiLayerActive) {
+        if (layerCount != 1U) return false;
+        const auto &l = layers[0];
+        uint32_t slot = 0U;
+        const bool geomOk = (!l.geom.scaled() && l.geom.dx == 0U && l.geom.dy == 0U &&
+                             l.geom.sx == 0U && l.geom.sy == 0U &&
+                             l.geom.sw == st->width && l.geom.sh == st->height);
+        const bool fmtOk = (l.active && !l.ubwc.active && l.format == native_dpu::kFmtBgra8 && geomOk);
+        const bool strideOk = ((l.stride & 63U) == 0U && l.stride != 0U && (l.stride >> 6) <= 0x1FFFU);
+        const bool isDry = (l.surface.pages == 0U && l.iova == 0x10000000U);
+        const bool iovaOk = isDry || stage2SlotFromIova(l.iova, &slot);
+        const bool validOk = isDry || (iovaOk && st->scanoutSlots[slot].valid);
+        if (!fmtOk || !strideOk || !validOk) {
+            static uint32_t rejectLog = 0U;
+            if (rejectLog++ < 4U) {
+                IOLog("orin-disp: Stage2 canScanout reject #%u act=%u ubwc=%u fmt=0x%08x stride=%u iova=0x%08x slot=%u valid=%u\n",
+                      rejectLog, l.active ? 1U : 0U, l.ubwc.active ? 1U : 0U,
+                      l.format, l.stride, l.iova, slot, validOk ? 1U : 0U);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    if (layerCount == 0U || layerCount > native_dpu::kMaxLayers) return false;
+    bool anyActive = false;
+    for (uint32_t lIdx = 0U; lIdx < layerCount; ++lIdx) {
+        const auto &l = layers[lIdx];
+        if (!l.active) continue;
+        anyActive = true;
+        if (!stage2ValidateMultiLayerOne(*st, lIdx, l, false /*allowDryRun*/, nullptr, nullptr)) {
+            static uint32_t mlRejectLog = 0U;
+            if (mlRejectLog++ < 8U) {
+                IOLog("orin-disp: Phase4 canScanout reject #%u layer=%u/%u fmt=0x%08x tr=%u stride=%u yuv=(%u/%u off=0x%x/0x%x m=%u) geom=(%u,%u %ux%u->%u,%u %ux%u) iova=0x%08x\n",
+                      mlRejectLog, lIdx, st->activeMaxLayers, l.format, l.transfer, l.stride,
+                      l.video.yPitch, l.video.uvPitch, l.video.yBase, l.video.uvBase, l.video.matrix,
+                      l.geom.sx, l.geom.sy, l.geom.sw, l.geom.sh,
+                      l.geom.dx, l.geom.dy, l.geom.dw, l.geom.dh, l.iova);
+            }
+            return false;
+        }
+    }
+    return anyActive;
 }
 
 static bool stage2BackendQuerySurfaceFences(void *ctx, const native_dpu::SurfaceKey * /*keys*/,
@@ -1514,10 +2016,346 @@ static void stage2FlushScanoutToDram(OrinDisplayState &st, uint32_t slot) {
     }
 }
 
-static bool stage2BackendPresent(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
-                                 bool /*fastFlip*/, uint64_t *outLatchHint) {
+static void stage2FlushMultiSlotsToDram(OrinDisplayState &st, uint32_t slotMask) {
+    const unsigned mode = stage2FlushMode();
+    if (mode == 0U) return;
+    nvgpu_flush_l2_for_display();
+    if (mode == 1U) {
+        for (uint32_t s = 0U; s < kScanoutSlots; ++s) {
+            if (((slotMask >> s) & 1U) != 0U) {
+                stage2FlushSlotPagesCpu(st, s);
+            }
+        }
+    } else {
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+}
+
+static inline bool multiWinConfigEquals(const orin_dce::Nvc67eMultiWinConfig &a,
+                                        const orin_dce::Nvc67eMultiWinConfig &b) {
+    return a.hCtxDmaIso == b.hCtxDmaIso &&
+           a.isYuv420 == b.isYuv420 &&
+           a.tenBit == b.tenBit &&
+           a.fullRange == b.fullRange &&
+           a.isFp16 == b.isFp16 &&
+           a.usePqIlut == b.usePqIlut &&
+           a.opaqueBlend == b.opaqueBlend &&
+           a.useTaps5 == b.useTaps5 &&
+           a.enableScalingCsc == b.enableScalingCsc &&
+           a.yuvMatrix == b.yuvMatrix &&
+           a.params == b.params &&
+           a.surfWidth == b.surfWidth &&
+           a.surfHeight == b.surfHeight &&
+           a.sx == b.sx && a.sy == b.sy && a.sw == b.sw && a.sh == b.sh &&
+           a.dw == b.dw && a.dh == b.dh &&
+           a.pitch0Bytes == b.pitch0Bytes &&
+           a.pitch1Bytes == b.pitch1Bytes &&
+           a.offset0Bytes == b.offset0Bytes &&
+           a.offset1Bytes == b.offset1Bytes &&
+           a.hIlutCtx == b.hIlutCtx;
+}
+
+static bool orinNvdisplayPresentLayers(OrinDisplayState &st,
+                                       const native_dpu::LayerDesc *layers,
+                                       uint32_t layerCount,
+                                       uint32_t backgroundArgb,
+                                       bool /*fastFlip*/,
+                                       uint64_t *outLatchHint) {
+    if (!st.multiLayerActive || !st.dispMmio.base) return false;
+    const uint32_t maxWins = st.activeMaxLayers;
+
+    // Synthesize single-window boot GOP config when directToBoot() passes (nullptr, 0).
+    orin_dce::Nvc67eMultiWinConfig nextCfg[kOverlayWindows] = {};
+    uint32_t nextPtOut[kOverlayWindows] = {};
+    bool nextActive[kOverlayWindows] = {};
+    uint32_t flushSlotMask = 0U;
+    uint32_t activeWinCount = 0U;
+    bool hasYuvLayer = false;
+    int32_t firstActiveWin = -1;
+
+    if (!layers || layerCount == 0U) {
+        if (st.bootFbStride < 64U || (st.bootFbStride & 63U) != 0U) return false;
+        nextActive[0] = true;
+        activeWinCount = 1U;
+        firstActiveWin = 0;
+        orin_dce::Nvc67eMultiWinConfig &c0 = nextCfg[0];
+        c0.winIdx             = 0U;
+        c0.hCtxDmaIso         = kStage2BootCtxHandle;
+        c0.opaqueBlend        = true;
+        c0.params             = kWinFmtA8R8G8B8;
+        c0.surfWidth          = st.width;
+        c0.surfHeight         = st.height;
+        c0.sw                 = st.width;
+        c0.sh                 = st.height;
+        c0.dw                 = st.width;
+        c0.dh                 = st.height;
+        c0.pitch0Bytes        = static_cast<uint32_t>(st.bootFbStride);
+        c0.hIlutCtx           = kStage2IlutSdrCtxHandle;
+        c0.minPresentInterval = st.win0Mpi;
+        c0.nonTearing         = true;
+        c0.supportsHvFlip     = st.supportsHvFlip;
+        c0.csc0Present        = st.winCaps[0].csc0Present;
+        c0.cscLutsPresent     = st.winCaps[0].cscLutsPresent;
+        c0.csc10Present       = st.winCaps[0].csc10Present;
+        c0.csc11Present       = st.winCaps[0].csc11Present;
+        c0.tmoPresent         = st.winCaps[0].tmoPresent;
+        nextPtOut[0]          = 0U;
+    } else {
+        if (layerCount > native_dpu::kMaxLayers) return false;
+        for (uint32_t w = 0U; w < layerCount; ++w) {
+            if (!layers[w].active) continue;
+            uint32_t slot = 0U;
+            if (!stage2ValidateMultiLayerOne(st, w, layers[w], true /*requireMappedSlot*/, &slot, &nextCfg[w])) {
+                return false;
+            }
+            nextActive[w] = true;
+            nextPtOut[w] = (layers[w].geom.dx & 0xFFFFU) | ((layers[w].geom.dy & 0xFFFFU) << 16);
+            flushSlotMask |= (1U << slot);
+            ++activeWinCount;
+            if (nextCfg[w].isYuv420) hasYuvLayer = true;
+            if (firstActiveWin < 0) firstActiveWin = static_cast<int32_t>(w);
+        }
+    }
+
+    if (flushSlotMask != 0U) {
+        const uint64_t ft0 = nowUs();
+        stage2FlushMultiSlotsToDram(st, flushSlotMask);
+        const uint64_t ft1 = nowUs();
+        if (ft1 >= ft0) {
+            st.flushTotalUs += (ft1 - ft0);
+            ++st.flushSamples;
+        }
+    }
+
+    uint32_t winTouchMask = 0U;
+    uint32_t immTouchMask = 0U;
+    for (uint32_t w = 0U; w < maxWins; ++w) {
+        if (nextActive[w]) {
+            const bool immChanged = !st.winImmSeeded[w] || (st.winImmPointOut[w] != nextPtOut[w]);
+            const bool winChanged = !st.winEnabled[w] || immChanged || !multiWinConfigEquals(st.curWinCfg[w], nextCfg[w]);
+            if (immChanged) immTouchMask |= (1U << w);
+            if (winChanged) winTouchMask |= (1U << w);
+        } else if (st.winEnabled[w]) {
+            // Cleanly disable newly-unused window so no ghost video frame remains on screen!
+            winTouchMask |= (1U << w);
+        }
+    }
+
+    if (winTouchMask == 0U && firstActiveWin >= 0) {
+        // Re-submitted identical frame: still issue a VSync-locked flip on the lowest active window.
+        winTouchMask = (1U << static_cast<uint32_t>(firstActiveWin));
+    }
+
+    const uint32_t effBgRgb = (!layers || layerCount == 0U) ? 0U : (backgroundArgb & 0x00FFFFFFU);
+    const bool bgChanged = st.coreChannelReady && st.corePbVirt &&
+                           (effBgRgb != (st.curDesktopBgArgb & 0x00FFFFFFU)) &&
+                           (winTouchMask != 0U);
+
+    if (winTouchMask == 0U) {
+        st.lastTouchedWinMask = 0U;
+        st.lastTouchedImmMask = 0U;
+        st.lastCoreTouched = false;
+        __atomic_store_n(&st.lastPresentedLatched, 1U, __ATOMIC_RELEASE);
+        if (outLatchHint) *outLatchHint = mach_absolute_time();
+        return true;
+    }
+
+    uint32_t notifWin = 0U;
+    for (uint32_t w = 0U; w < maxWins; ++w) {
+        if (((winTouchMask >> w) & 1U) != 0U) {
+            notifWin = w;
+            break;
+        }
+    }
+
+    uint32_t hNotifCtx = 0U;
+    uint32_t notifOff16B = 0U;
+    if (st.win0NotifReady && st.win0NotifActive && st.win0NotifVirt) {
+        const uint32_t slot = (++st.win0NotifSeq) & 0x3FU;
+        uint8_t *slotPtr = st.win0NotifVirt + slot * 64U;
+        auto *n = reinterpret_cast<volatile uint32_t *>(slotPtr);
+        n[0] = 0U;
+        n[1] = 0U;
+        n[2] = 1U;
+        n[3] = 0U;
+        dmaCleanInvPoC(slotPtr, 64U);
+        hNotifCtx = kStage2NotifCtxHandle;
+        notifOff16B = slot * 4U;
+        __atomic_store_n(&st.lastPresentedNotifSlot, slot, __ATOMIC_RELEASE);
+    }
+
+    const bool multiWinInterlock = ((winTouchMask & (winTouchMask - 1U)) != 0U) || bgChanged;
+    uint32_t hwWinTouchMask = 0U;
+    for (uint32_t w = 0U; w < maxWins; ++w) {
+        if (((winTouchMask >> w) & 1U) != 0U) {
+            hwWinTouchMask |= (1U << st.winHwIdx[w]);
+        }
+    }
+    const uint32_t winIlockMask = multiWinInterlock ? hwWinTouchMask : 0U;
+
+    if (bgChanged) {
+        if (!st.corePb.ensureSpace(12U)) return false;
+        const uint32_t ahBase = coreHeadBase(st.dceActiveHead);
+        const uint32_t r16 = ((effBgRgb >> 16) & 0xFFU) * 257U;
+        const uint32_t g16 = ((effBgRgb >> 8) & 0xFFU) * 257U;
+        const uint32_t b16 = (effBgRgb & 0xFFU) * 257U;
+        st.corePb.push1(ahBase + kCoreHeadDesktopAlphaRed, 0xFFU | (r16 << 16));
+        st.corePb.push1(ahBase + kCoreHeadDesktopGreenBlue, g16 | (b16 << 16));
+        st.corePb.push1(kCoreMethSetInterlockFlags, 0U);
+        st.corePb.push1(kCoreMethSetWinInterlock, hwWinTouchMask);
+        st.corePb.push1(kCoreMethUpdate, 1U);
+        dmaCleanPoC(st.corePbVirt, st.corePb.sizeBytes);
+    }
+
+    // Encode all touched NVC67B winImm[w] & NVC67E win[w] pushbuffers before writing any PUT register.
+    for (uint32_t w = 0U; w < maxWins; ++w) {
+        if (((immTouchMask >> w) & 1U) != 0U) {
+            const int16_t dx = static_cast<int16_t>(static_cast<uint16_t>(nextPtOut[w] & 0xFFFFU));
+            const int16_t dy = static_cast<int16_t>(static_cast<uint16_t>((nextPtOut[w] >> 16) & 0xFFFFU));
+            if (!st.winImmPb[w].encodeWinImmPointOut(dx, dy, true /*interlockWithWin*/, true /*releaseElv*/)) {
+                return false;
+            }
+            dmaCleanPoC(st.winImmPbVirt[w], st.winImmPb[w].sizeBytes);
+        }
+        if (((winTouchMask >> w) & 1U) != 0U) {
+            const uint32_t wNotifCtx = (w == notifWin) ? hNotifCtx : 0U;
+            const uint32_t wNotifOff = (w == notifWin) ? notifOff16B : 0U;
+            if (nextActive[w]) {
+                orin_dce::Nvc67eMultiWinConfig &cfg = nextCfg[w];
+                cfg.hNotifCtx         = wNotifCtx;
+                cfg.notifOffset16B    = wNotifOff;
+                cfg.interlockWithCore = bgChanged;
+                cfg.interlockWithImm  = (((immTouchMask >> w) & 1U) != 0U);
+                cfg.winInterlockMask  = winIlockMask;
+                if (!orin_dce::encodeNvc67eMultiLayerWindow(st.winPb[w], cfg)) {
+                    return false;
+                }
+            } else {
+                if (!st.winPb[w].encodeWindowDisable(winIlockMask, wNotifCtx, wNotifOff,
+                                                     nullptr /*wrapped*/,
+                                                     st.supportsHvFlip, st.winCaps[w].tmoPresent)) {
+                    return false;
+                }
+            }
+            dmaCleanPoC(st.winPbVirt[w], st.winPb[w].sizeBytes);
+        }
+    }
+
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint64_t subNow = nowUs();
+    if (st.prevFlipSubmitUs != 0ULL && subNow > st.prevFlipSubmitUs) {
+        const uint64_t fdt = subNow - st.prevFlipSubmitUs;
+        if (fdt < 50000ULL) {
+            st.activeFlipDtSumUs += fdt;
+            ++st.activeFlipSamples;
+        }
+    }
+    st.prevFlipSubmitUs = subNow;
+    st.lastPresentedVblank = __atomic_load_n(&orin_disp_vblank_irqs, __ATOMIC_ACQUIRE);
+    st.lastPresentedCtx = nextActive[notifWin] ? nextCfg[notifWin].hCtxDmaIso : 0U;
+    st.lastNotifWin = notifWin;
+    st.lastTouchedWinMask = winTouchMask;
+    st.lastTouchedImmMask = immTouchMask;
+    st.lastCoreTouched = bgChanged;
+    st.lastPresentedSubmitLine = mmioRead32(&st.dispMmio, udispWinAssy(0U) + orin_dce::kNvc67eGetLine) & 0xFFFFU;
+    __atomic_store_n(&st.lastPresentedAtUs, subNow, __ATOMIC_RELEASE);
+    st.lastPresentedArmed = false;
+    st.lastPresentedArmedVb = 0ULL;
+    __atomic_store_n(&st.lastPresentedLatched, 0U, __ATOMIC_RELEASE);
+
+    // Hardware kickoff order (matches nvkms-evo3.c nvEvoUpdateC3 / UpdateWindowC3):
+    // Core PUT (if bgChanged) -> winImm[w] PUT -> win[w] PUT.
+    if (bgChanged) {
+        st.curDesktopBgArgb = 0xFF000000U | effBgRgb;
+        st.lastCorePut = st.corePb.putBytes;
+        mmioWrite32(&st.dispMmio, kUdispCoreAssy + kCoreMethPut, st.corePb.putBytes);
+    }
+    for (uint32_t w = 0U; w < maxWins; ++w) {
+        const uint32_t hwW = st.winHwIdx[w];
+        if (((immTouchMask >> w) & 1U) != 0U) {
+            st.winImmSeeded[w] = true;
+            st.winImmPointOut[w] = nextPtOut[w];
+            st.lastWinImmPut[w] = st.winImmPb[w].putBytes;
+            mmioWrite32(&st.dispMmio, udispWinImmAssy(hwW) + kWinImmMethPut, st.winImmPb[w].putBytes);
+        }
+        if (((winTouchMask >> w) & 1U) != 0U) {
+            st.winEnabled[w] = nextActive[w];
+            if (nextActive[w]) {
+                st.curWinCfg[w] = nextCfg[w];
+            } else {
+                __builtin_memset(&st.curWinCfg[w], 0, sizeof(st.curWinCfg[w]));
+            }
+            st.lastWinPut[w] = st.winPb[w].putBytes;
+            if (w == 0U) {
+                st.win0Pb = st.winPb[0];
+                st.lastPresentedPut = st.winPb[0].putBytes;
+            }
+            mmioWrite32(&st.dispMmio, udispWinAssy(hwW) + kWinMethPut, st.winPb[w].putBytes);
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    if (layers && layerCount > 0U) {
+        const uint64_t f = __atomic_fetch_add(&orin_disp_stage2_flips, 1ULL, __ATOMIC_RELAXED) + 1ULL;
+        uint64_t mlCnt = __atomic_load_n(&orin_disp_multilayer_flips, __ATOMIC_RELAXED);
+        uint64_t yuvCnt = __atomic_load_n(&orin_disp_yuv_flips, __ATOMIC_RELAXED);
+        if (activeWinCount >= 2U) {
+            mlCnt = __atomic_fetch_add(&orin_disp_multilayer_flips, 1ULL, __ATOMIC_RELAXED) + 1ULL;
+        }
+        if (hasYuvLayer) {
+            yuvCnt = __atomic_fetch_add(&orin_disp_yuv_flips, 1ULL, __ATOMIC_RELAXED) + 1ULL;
+        }
+        if (f == 1ULL || (hasYuvLayer && yuvCnt == 1ULL) || (activeWinCount >= 2U && mlCnt == 1ULL) ||
+            f == 60ULL || (f % 600ULL) == 0ULL) {
+            const uint32_t curGfsr = st.stage2SmmuActive ? mmioRead32(&st.smmuIsoMmio, kSmmuGfsr) : 0U;
+            const uint32_t curFsr  = st.stage2SmmuActive ? mmioRead32(&st.smmuIsoMmio, st.smmuCbOff + kSmmuCbFsr) : 0U;
+            const uint64_t avgFlush = st.flushSamples ? (st.flushTotalUs / st.flushSamples) : 0ULL;
+            const uint64_t avgLatch = st.latchSamples ? (st.latchTotalUs / st.latchSamples) : 0ULL;
+            IOLog("orin-disp: Phase4 FLIP #%llu activeWins=%u/%u touch=0x%x/0x%x ml=%llu yuv=%llu gfsr=0x%x fsr=0x%x flush=%lluus latch=%lluus line=%u\n",
+                  static_cast<unsigned long long>(f), activeWinCount, maxWins,
+                  winTouchMask, immTouchMask,
+                  static_cast<unsigned long long>(mlCnt),
+                  static_cast<unsigned long long>(yuvCnt),
+                  curGfsr, curFsr,
+                  static_cast<unsigned long long>(avgFlush),
+                  static_cast<unsigned long long>(avgLatch),
+                  st.lastPresentedSubmitLine);
+            if (f >= 600ULL && (f % 600ULL) == 0ULL) {
+                st.latchTotalUs = 0ULL;
+                st.latchSamples = 0ULL;
+                st.latchMinUs = UINT64_MAX;
+                st.latchMaxUs = 0ULL;
+                st.latchLateCount = 0ULL;
+                st.activeFlipDtSumUs = 0ULL;
+                st.activeFlipSamples = 0ULL;
+            }
+        }
+    }
+    if (outLatchHint) *outLatchHint = mach_absolute_time();
+    return true;
+}
+
+static bool stage2BackendPresentWithBg(void *ctx,
+                                       const native_dpu::LayerDesc *layers,
+                                       uint32_t layerCount,
+                                       uint32_t backgroundArgb,
+                                       bool fastFlip,
+                                       uint64_t *outLatchHint) {
     auto *st = static_cast<OrinDisplayState *>(ctx);
     if (!st || !st->stage2FlipActive) return false;
+    if (st->multiLayerActive) {
+        return orinNvdisplayPresentLayers(*st, layers, layerCount, backgroundArgb, fastFlip, outLatchHint);
+    }
+    return false;
+}
+
+static bool stage2BackendPresent(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
+                                 bool fastFlip, uint64_t *outLatchHint) {
+    auto *st = static_cast<OrinDisplayState *>(ctx);
+    if (!st || !st->stage2FlipActive) return false;
+    if (st->multiLayerActive) {
+        return orinNvdisplayPresentLayers(*st, layers, layerCount, 0xFF000000U, fastFlip, outLatchHint);
+    }
     if (!layers || layerCount == 0U) {
         return st->bootFbStride >= 64U &&
                stage2SubmitWin0Flip(*st, kStage2BootCtxHandle, static_cast<uint32_t>(st->bootFbStride), true);
@@ -1599,9 +2437,31 @@ static bool stage2BackendPollLatched(void *ctx, uint64_t *outConfirmAbs) {
     if (__atomic_load_n(&st->pendingImmFlip, __ATOMIC_ACQUIRE) != 0U) {
         return false;
     }
-    const uint32_t getOff = mmioRead32(&st->dispMmio, udispWinAssy(0U) + 0x04U);
-    if (getOff != st->lastPresentedPut) {
-        return false;
+    if (st->multiLayerActive) {
+        if (st->lastTouchedWinMask == 0U && !st->lastCoreTouched) {
+            if (outConfirmAbs) *outConfirmAbs = mach_absolute_time();
+            return true;
+        }
+        if (st->lastCoreTouched) {
+            const uint32_t cGet = mmioRead32(&st->dispMmio, kUdispCoreAssy + kCoreMethGet);
+            if (cGet != st->lastCorePut) return false;
+        }
+        for (uint32_t w = 0U; w < st->activeMaxLayers; ++w) {
+            const uint32_t hwW = st->winHwIdx[w];
+            if (((st->lastTouchedImmMask >> w) & 1U) != 0U) {
+                const uint32_t ig = mmioRead32(&st->dispMmio, udispWinImmAssy(hwW) + kWinImmMethGet);
+                if (ig != st->lastWinImmPut[w]) return false;
+            }
+            if (((st->lastTouchedWinMask >> w) & 1U) != 0U) {
+                const uint32_t wg = mmioRead32(&st->dispMmio, udispWinAssy(hwW) + kWinMethGet);
+                if (wg != st->lastWinPut[w]) return false;
+            }
+        }
+    } else {
+        const uint32_t getOff = mmioRead32(&st->dispMmio, udispWinAssy(0U) + 0x04U);
+        if (getOff != st->lastPresentedPut) {
+            return false;
+        }
     }
 
     bool latched = false;
@@ -1622,7 +2482,8 @@ static bool stage2BackendPollLatched(void *ctx, uint64_t *outConfirmAbs) {
         // so ARMED matching lastPresentedCtx is NOT yet on-screen. Wait until at least one
         // hardware VBlank has elapsed AFTER the flip entered ARMED so the previous scanout
         // surface is never retired back to WindowServer mid-frame.
-        const uint32_t armedCtx = mmioRead32(&st->dispMmio, udispWinAssy(0U) + 0x800U + 0x240U);
+        const uint32_t checkWin = st->multiLayerActive ? st->winHwIdx[st->lastNotifWin] : 0U;
+        const uint32_t armedCtx = mmioRead32(&st->dispMmio, udispWinAssy(checkWin) + 0x800U + 0x240U);
         if (armedCtx == st->lastPresentedCtx) {
             const uint64_t curVb = __atomic_load_n(&orin_disp_vblank_irqs, __ATOMIC_ACQUIRE);
             if (!st->lastPresentedArmed) {
@@ -1774,6 +2635,10 @@ static bool startDceStage2Scanout(OrinDisplayState &st, uint32_t activeHead) {
                 const bool coreOk = dceRmRpcSync(st, rpcBuf, txLen, rpcCap, &rxLen);
                 const uint32_t coreRes = reinterpret_cast<const RpcMessageHeader *>(rpcBuf)->rpcResult;
                 coreReady = corePbOk && coreOk;
+                st.coreChannelReady = coreReady;
+                if (coreReady) {
+                    st.corePb.init(st.corePbVirt, 4096U);
+                }
                 IOLog("orin-disp: Stage2 NVC67D_CORE pbOk=%u(0x%x) allocOk=%u(0x%x) pbPa=0x%llx\n",
                       corePbOk ? 1U : 0U, corePbRes, coreOk ? 1U : 0U, coreRes,
                       static_cast<unsigned long long>(st.corePbPhys));
@@ -2154,25 +3019,538 @@ static bool startDceStage2Scanout(OrinDisplayState &st, uint32_t activeHead) {
             IOLog("orin-disp: Stage2 smmu_iso unavailable/unproven -> keeping clean GOP copy\n");
             return false;
         }
+        // Phase 4: Optional multi-layer NVC67E + NVC67B + Precomp ILUT/OLUT/CSC activation
+        // (skipped completely when orin-disp-layers=1 so single-window win0 BYPASS fast path is untouched).
+        if (st.requestedMaxLayers >= 2U && st.coreChannelReady && st.corePbVirt) {
+            auto waitDmaCaughtUp = [&](uint32_t udispAssyBase, uint32_t wantPut, uint32_t timeoutUs) -> bool {
+                const uint64_t dl = nowUs() + timeoutUs;
+                while (nowUs() < dl) {
+                    if (mmioRead32(&st.dispMmio, udispAssyBase + 0x04U) == wantPut) return true;
+                    IODelay(20U);
+                }
+                return mmioRead32(&st.dispMmio, udispAssyBase + 0x04U) == wantPut;
+            };
+            auto allocDceDispDmaCh = [&](uint32_t hClass, uint32_t inst, uint32_t hObj,
+                                         IOBufferMemoryDescriptor **outDesc,
+                                         uint8_t **outVirt, uint64_t *outPhys,
+                                         orin_dce::Nvc67ePushbuffer *outPb) -> bool {
+                uint64_t *v64 = nullptr;
+                if (!allocSmmuTablePage(outDesc, &v64, outPhys, 4096U)) return false;
+                *outVirt = reinterpret_cast<uint8_t *>(v64);
+                outPb->init(*outVirt, 4096U);
+                dmaCleanPoC(*outVirt, 4096U);
+
+                Nv2080DispChannelPushbufferParams cpb = {};
+                cpb.addressSpace     = kAddrSpaceSysmem;
+                cpb.physicalAddr     = *outPhys;
+                cpb.limit            = 4095ULL;
+                cpb.cacheSnoop       = 0U;
+                cpb.hclass           = hClass;
+                cpb.channelInstance  = inst;
+                cpb.valid            = 1U;
+                cpb.pbTargetAperture = kPbTargetPhysNvm;
+                cpb.channelPBSize    = kPbSize4Kb;
+                cpb.subDeviceId      = 0U;
+                uint32_t rxl = 0U;
+                uint32_t txl = buildGspRmControlRpc(rpcBuf, rpcCap, st.dceRmClient, st.dceRmSubdevice,
+                                                    kCtrlDispChannelPushbuf, &cpb, sizeof(cpb));
+                if (!dceRmRpcSync(st, rpcBuf, txl, rpcCap, &rxl)) {
+                    st.lastMlRpcRes = reinterpret_cast<const RpcMessageHeader *>(rpcBuf)->rpcResult;
+                    return false;
+                }
+
+                Nv50VaioChannelDmaAllocParams ap = {};
+                ap.channelInstance = inst;
+                ap.channelPBSize   = kPbSize4Kb;
+                txl = buildGspRmAllocRpc(rpcBuf, rpcCap, st.dceRmClient, st.dceRmDisplay,
+                                         hObj, hClass, &ap, sizeof(ap));
+                const bool ok = dceRmRpcSync(st, rpcBuf, txl, rpcCap, &rxl);
+                st.lastMlRpcRes = reinterpret_cast<const RpcMessageHeader *>(rpcBuf)->rpcResult;
+                return ok;
+            };
+            auto uploadWinPrecompSram = [&](uint32_t w) -> bool {
+                orin_dce::Nvc67ePushbuffer &pb = st.winPb[w];
+                uint8_t *pbVirt = st.winPbVirt[w];
+                const uint32_t uBase = udispWinAssy(st.winHwIdx[w]);
+                uint32_t batchCount = 0U;
+                auto flushBatch = [&]() -> bool {
+                    if (batchCount == 0U) return true;
+                    batchCount = 0U;
+                    dmaCleanPoC(pbVirt, pb.sizeBytes);
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    mmioWrite32(&st.dispMmio, uBase + kWinMethPut, pb.putBytes);
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    return waitDmaCaughtUp(uBase, pb.putBytes, 25000U);
+                };
+                auto emitWord = [&](uint32_t meth, uint32_t val) -> bool {
+                    if (batchCount >= 220U && !flushBatch()) return false;
+                    if (!pb.ensureSpace(4U)) return false;
+                    pb.push1(meth, val);
+                    ++batchCount;
+                    return true;
+                };
+                if (st.winCaps[w].scalerPresent) {
+                    for (uint32_t ratio = 0U; ratio < 3U; ++ratio) {
+                        for (uint32_t phase = 0U; phase < 16U; ++phase) {
+                            for (uint32_t tap = 0U; tap < 4U; ++tap) {
+                                const uint32_t data = static_cast<uint32_t>(
+                                    static_cast<int32_t>(kScalerTaps5Coeff[ratio][phase][tap])) & 0x3FFU;
+                                const uint32_t idx = (((ratio << 6) | (phase << 2) | tap) & 0xFFU) << 12;
+                                if (!emitWord(kWinMethSetScalerCoeff, idx | data)) return false;
+                            }
+                        }
+                    }
+                }
+                if (st.winCaps[w].cscLutsPresent) {
+                    for (uint32_t i = 0U; i < 33U; ++i) {
+                        const uint32_t v = (i & 0x3FU) | ((static_cast<uint32_t>(kOetfPq512SegSizesLog2[i]) & 0x7U) << 16);
+                        if (!emitWord(kWinMethSetCsc0LutSeg, v)) return false;
+                    }
+                    for (uint32_t i = 0U; i < 336U; ++i) {
+                        const uint32_t v = (i & 0x7FFU) | (static_cast<uint32_t>(kOetfPq512Entries[i]) << 16);
+                        if (!emitWord(kWinMethSetCsc0LutEntry, v)) return false;
+                    }
+                    for (uint32_t i = 0U; i < 64U; ++i) {
+                        const uint32_t v = (i & 0x3FU) | ((static_cast<uint32_t>(kEotfPq512SegSizesLog2[i]) & 0x7U) << 16);
+                        if (!emitWord(kWinMethSetCsc1LutSeg, v)) return false;
+                    }
+                    for (uint32_t i = 0U; i < 507U; ++i) {
+                        const uint32_t v = (i & 0x7FFU) | (static_cast<uint32_t>(kEotfPq512Entries[i]) << 16);
+                        if (!emitWord(kWinMethSetCsc1LutEntry, v)) return false;
+                    }
+                }
+                return flushBatch();
+            };
+
+            const MmioOps dispIo = {&st.dispMmio, mmioRead32, mmioWrite32, mmioBarrier, mmioDelayUs};
+            const uint32_t ihubCapA = mmioRead32(&st.dispMmio, kRegFeSwIhubCommonCapA);
+            const uint32_t ihubCapC = mmioRead32(&st.dispMmio, kRegFeSwIhubCommonCapC);
+            st.supportsHvFlip = (ihubCapC != 0xFFFFFFFFU) && ((ihubCapC & kIhubCapCSupportHorVerFlip) != 0U);
+            st.postcompHeadCaps = readPostcompHeadCaps(dispIo, activeHead, st.probeSnap.swSysCap);
+            const uint32_t hwWinMask = (st.probeSnap.swSysCapB != 0U && st.probeSnap.swSysCapB != 0xFFFFFFFFU)
+                ? (st.probeSnap.swSysCapB & 0xFFU) : 0x3FU;
+            PrecompWinCaps hwWinCaps[kMaxHwWindows] = {};
+            for (uint32_t hwW = 0U; hwW < kMaxHwWindows; ++hwW) {
+                hwWinCaps[hwW] = readPrecompWinCaps(dispIo, hwW, hwWinMask);
+            }
+            IOLog("orin-disp: Phase4 FE_SW caps head%u post=0x%08x/0x%08x/0x%08x(ocsc0=%u olutDir=%u) ihub=0x%08x/0x%08x(hvFlip=%u) win0..2 capA=0x%08x/0x%08x/0x%08x\n",
+                  activeHead,
+                  st.postcompHeadCaps.capA, st.postcompHeadCaps.capB, st.postcompHeadCaps.capC,
+                  st.postcompHeadCaps.ocsc0Present ? 1U : 0U, st.postcompHeadCaps.olutDirect ? 1U : 0U,
+                  ihubCapA, ihubCapC, st.supportsHvFlip ? 1U : 0U,
+                  mmioRead32(&st.dispMmio, regFeSwPrecompWinPipeHdrCapA(0U)),
+                  mmioRead32(&st.dispMmio, regFeSwPrecompWinPipeHdrCapA(1U)),
+                  mmioRead32(&st.dispMmio, regFeSwPrecompWinPipeHdrCapA(2U)));
+
+            // Pick up to requestedMaxLayers legal hardware windows for activeHead:
+            //   - Slot 0 is always hwWin 0 (UEFI's live scanout window).
+            //   - Slots 1..N-1 select existing, usable HW windows permitted on activeHead by
+            //     NV0073_CTRL_CMD_SPECIFIC_GET_VALID_HEAD_WINDOW_ASSIGNMENT and not owned by another head.
+            const uint32_t wantWins = (st.requestedMaxLayers <= kOverlayWindows) ? st.requestedMaxLayers : kOverlayWindows;
+            uint32_t numWins = 0U;
+            uint32_t activeHwWinMask = 0U;
+            if (hwWinCaps[0].usable) {
+                st.winHwIdx[0] = 0U;
+                st.winCaps[0]  = hwWinCaps[0];
+                activeHwWinMask = 1U;
+                numWins = 1U;
+                for (uint32_t hwW = 1U; hwW < kMaxHwWindows && numWins < wantWins; ++hwW) {
+                    if (!hwWinCaps[hwW].usable) continue;
+                    const uint32_t armOwn = mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetControl(hwW)) & kCoreWinOwnerMask;
+                    if (armOwn != kCoreWinOwnerNone && armOwn != activeHead) continue;
+                    if (st.hasValidWinHeadMask &&
+                        st.validWinHeadMask[hwW] != kNv0073FlexibleWinAssign &&
+                        ((st.validWinHeadMask[hwW] >> activeHead) & 1U) == 0U) {
+                        continue;
+                    }
+                    st.winHwIdx[numWins] = hwW;
+                    st.winCaps[numWins]  = hwWinCaps[hwW];
+                    activeHwWinMask |= (1U << hwW);
+                    ++numWins;
+                }
+            }
+
+            const char *mlFailStage = "ok";
+            bool mlOk = (numWins >= 2U) && ensureStage2LutBuffer(st);
+            if (!mlOk) mlFailStage = (numWins < 2U) ? "numWins<2" : "lutAlloc";
+            const uint64_t lutDmaBase = (st.stage2SmmuActive && st.smmuL3LutVirt)
+                ? static_cast<uint64_t>(kLutIovaBase) : st.lutPhys;
+
+            if (mlOk) {
+                mlOk = dispInstMemWriteCtxDma(st.dispInstVirt, kStage2IlutSdrInstOff,
+                                              lutDmaBase + kLutOffIlutIdentity, kLutBytesIlutIdentity, false, false) &&
+                       dispInstMemWriteCtxDma(st.dispInstVirt, kStage2IlutPqInstOff,
+                                              lutDmaBase + kLutOffIlutPqEotf, kLutBytesIlutPqEotf, false, false) &&
+                       dispInstMemWriteCtxDma(st.dispInstVirt, kStage2OlutInstOff,
+                                              lutDmaBase + kLutOffOlutIdentity, kLutBytesOlutIdentity, false, false) &&
+                       stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, kStage2OlutCtxHandle,
+                                                   kStage2OlutInstOff, kDispChnNumCore);
+                if (mlOk && st.win0NotifReady) {
+                    mlOk = stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, kStage2NotifCtxHandle,
+                                                       kStage2NotifInstOff, kDispChnNumCore);
+                }
+                for (uint32_t w = 0U; w < numWins && mlOk; ++w) {
+                    const uint32_t chn = dispChnNumWin(st.winHwIdx[w]);
+                    mlOk = stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, kStage2BootCtxHandle,
+                                                       kStage2BootInstOff, chn) &&
+                           stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, kStage2IlutSdrCtxHandle,
+                                                       kStage2IlutSdrInstOff, chn) &&
+                           stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, kStage2IlutPqCtxHandle,
+                                                       kStage2IlutPqInstOff, chn);
+                    if (mlOk && st.win0NotifReady) {
+                        mlOk = stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, kStage2NotifCtxHandle,
+                                                           kStage2NotifInstOff, chn);
+                    }
+                }
+                if (!mlOk) mlFailStage = "instMemBind";
+                dmaCleanPoC(st.dispInstVirt, kDispInstMemBytes);
+            }
+
+            // Alias win[0] to win0Pb and allocate NVC67E win[1..N-1] + NVC67B winImm[0..N-1].
+            // Use disjoint handle ranges 0xC101E000+hwW / 0xC101B000+hwW so winImm never collides with dceRmCore (0xC100C67D).
+            if (mlOk) {
+                st.winPbDesc[0] = st.win0PbDesc;
+                st.winPbVirt[0] = st.win0PbVirt;
+                st.winPbPhys[0] = st.win0PbPhys;
+                st.winPb[0]     = st.win0Pb;
+                st.winReady[0]  = true;
+
+                for (uint32_t w = 1U; w < numWins && mlOk; ++w) {
+                    const uint32_t hwW = st.winHwIdx[w];
+                    st.winReady[w] = allocDceDispDmaCh(kNvClassWinC67E, hwW, 0xC101E000U + hwW,
+                                                       &st.winPbDesc[w], &st.winPbVirt[w],
+                                                       &st.winPbPhys[w], &st.winPb[w]);
+                    if (!st.winReady[w]) {
+                        IOLog("orin-disp: Phase4 RM_ALLOC NVC67E hwWin%u(slot%u) failed (res=0x%x) -> keeping single-layer\n",
+                              hwW, w, st.lastMlRpcRes);
+                        mlFailStage = "rmAllocWin";
+                        mlOk = false;
+                    }
+                }
+                for (uint32_t w = 0U; w < numWins && mlOk; ++w) {
+                    const uint32_t hwW = st.winHwIdx[w];
+                    st.winImmReady[w] = allocDceDispDmaCh(kNvClassWinImmC67B, hwW, 0xC101B000U + hwW,
+                                                          &st.winImmPbDesc[w], &st.winImmPbVirt[w],
+                                                          &st.winImmPbPhys[w], &st.winImmPb[w]);
+                    if (!st.winImmReady[w]) {
+                        IOLog("orin-disp: Phase4 RM_ALLOC NVC67B winImm%u(slot%u) failed (res=0x%x) -> keeping single-layer\n",
+                              hwW, w, st.lastMlRpcRes);
+                        mlFailStage = "rmAllocWinImm";
+                        mlOk = false;
+                    }
+                }
+            }
+
+            // Upload Precomp 5-tap scaler & PQ CSC0/1 SRAM LUTs to win[0..N-1].
+            // Defer winImm[0] seeding until AFTER Step 1A finishes so no pending NVC67B RELEASE_ELV
+            // races with Core's SV1..SV3 modeset on the same LOADV edge!
+            if (mlOk) {
+                for (uint32_t w = 0U; w < numWins && mlOk; ++w) {
+                    mlOk = uploadWinPrecompSram(w);
+                    if (!mlOk) {
+                        IOLog("orin-disp: Phase4 Precomp SRAM upload timeout on slot%u(hwWin%u)\n", w, st.winHwIdx[w]);
+                        mlFailStage = "sramUpload";
+                    }
+                }
+                st.win0Pb = st.winPb[0];
+            }
+
+            // Two-Step Decoupled Phase 4 Activation (nvkms-modeset.c:3655-3672, 3775-3842):
+            //   Step 1A: Non-interlocked Core window assignment & usage bounds update (keeping OLUT=0/OCSC0=0
+            //            while win0 remains in BYPASS=ENABLE), waiting for Core completion notifier FINISHED
+            //            + 2 frames for DCE R5's post-SV3 Orin IMP arbitration worker.
+            //   Step 1B: Atomic interlocked Core Postcomp (Identity OLUT + OCSC0 +1/2048) + Win0 Precomp
+            //            (BYPASS=DISABLE + Identity ILUT) flip on the exact same LOADV edge!
+            if (mlOk) {
+                auto pollDceRmEvents = [&]() {
+                    if (st.dceHspMmio.base && st.dceRmNotifyCh.rxBase) {
+                        const uint32_t evRaw = mmioRead32(&st.dceHspMmio, orin_dce::hspSmOff(orin_dce::kMboxFromDceRmEvent));
+                        if ((evRaw & orin_dce::kMboxTagBit) != 0U) {
+                            mmioWrite32(&st.dceHspMmio, orin_dce::hspSmOff(orin_dce::kMboxFromDceRmEvent), 0U);
+                            mmioBarrier(nullptr);
+                        }
+                        dceDrainRmNotify(&st, mach_absolute_time());
+                    }
+                };
+                auto allocNotifSlot = [&](uint32_t *outHNotif, uint32_t *outOff16B, uint32_t *outSlot) {
+                    *outHNotif = 0U;
+                    *outOff16B = 0U;
+                    *outSlot   = 0U;
+                    if (st.win0NotifReady && st.win0NotifActive && st.win0NotifVirt) {
+                        const uint32_t s = (++st.win0NotifSeq) & 0x3FU;
+                        uint8_t *sp = st.win0NotifVirt + s * 64U;
+                        auto *n = reinterpret_cast<volatile uint32_t *>(sp);
+                        n[0] = 0U; n[1] = 0U; n[2] = 1U; n[3] = 0U;
+                        dmaCleanInvPoC(sp, 64U);
+                        *outHNotif = kStage2NotifCtxHandle;
+                        *outOff16B = s * 4U;
+                        *outSlot   = s;
+                    }
+                };
+
+                const uint32_t hwW0 = st.winHwIdx[0];
+                const uint32_t hwW1 = st.winHwIdx[1];
+                uint32_t hCoreNotif = 0U, coreNotifOff = 0U, coreNotifSlot = 0U;
+                allocNotifSlot(&hCoreNotif, &coreNotifOff, &coreNotifSlot);
+
+                st.corePb.init(st.corePbVirt, 4096U);
+                if (!orin_dce::encodeNvc67dCoreWindowSetup(st.corePb, dispIo, activeHead, st.width,
+                                                           activeHwWinMask, hwWinMask, hwWinCaps,
+                                                           hCoreNotif, coreNotifOff)) {
+                    IOLog("orin-disp: Phase4 Step1A Core window setup encode failed (mask=0x%x)\n", activeHwWinMask);
+                    mlFailStage = "coreSetupEncode";
+                    mlOk = false;
+                } else {
+                    dmaCleanPoC(st.corePbVirt, st.corePb.sizeBytes);
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    mmioWrite32(&st.dispMmio, kUdispCoreAssy + kCoreMethPut, st.corePb.putBytes);
+                    __asm__ volatile("dsb sy" ::: "memory");
+
+                    const uint64_t msBefore = __atomic_load_n(&st.dceModesetEvents, __ATOMIC_RELAXED);
+                    const uint64_t s1Deadline = nowUs() + 200000ULL;
+                    bool s1DmaDone = false;
+                    bool s1NotifDone = (hCoreNotif == 0U);
+                    bool s1HwReady = false;
+                    uint32_t coreNotifW0 = 0U;
+                    while (nowUs() < s1Deadline) {
+                        pollDceRmEvents();
+                        if (!s1DmaDone && mmioRead32(&st.dispMmio, kUdispCoreAssy + kCoreMethGet) == st.corePb.putBytes) {
+                            s1DmaDone = true;
+                        }
+                        if (s1DmaDone) {
+                            if (hCoreNotif != 0U && !s1NotifDone) {
+                                uint8_t *sp64 = st.win0NotifVirt + coreNotifSlot * 64U;
+                                dmaCleanInvPoC(sp64, 64U);
+                                coreNotifW0 = *reinterpret_cast<const volatile uint32_t *>(sp64);
+                                const uint32_t st64 = (coreNotifW0 >> kNvDispNotifStatusShift) & kNvDispNotifStatusMask;
+                                if (st64 == kNvDispNotifStatusFinished) {
+                                    s1NotifDone = true;
+                                }
+                            }
+                            const uint32_t armW1Pre = mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetControl(hwW1));
+                            const uint32_t armHeadUsePre = mmioRead32(&st.dispMmio, kUdispCoreArmed + coreHeadBase(activeHead) + kCoreHeadUsageBoundsOff);
+                            const uint64_t msNow = __atomic_load_n(&st.dceModesetEvents, __ATOMIC_RELAXED);
+                            if ((armW1Pre & kCoreWinOwnerMask) == activeHead &&
+                                (armHeadUsePre & kCoreHeadUsageOlutAllowed) != 0U) {
+                                s1HwReady = true;
+                                // Wait for DCE R5's post-SV3 MODESET END event before proceeding to Step 1B!
+                                if (msNow > msBefore) {
+                                    break;
+                                }
+                            }
+                        }
+                        IOSleep(1);
+                    }
+                    const uint32_t s1ArmW1 = mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetControl(hwW1));
+                    const bool s1Ok = s1DmaDone && (s1NotifDone || s1HwReady) && ((s1ArmW1 & kCoreWinOwnerMask) == activeHead);
+                    IOLog("orin-disp: Phase4 Step1A Core WinAssign mask=0x%x ok=%u dma=%u notif=%u(0x%08x) hw=%u armW%u=0x%x msEv=%u\n",
+                          activeHwWinMask, s1Ok ? 1U : 0U, s1DmaDone ? 1U : 0U, s1NotifDone ? 1U : 0U,
+                          coreNotifW0, s1HwReady ? 1U : 0U, hwW1, s1ArmW1,
+                          static_cast<unsigned>(__atomic_load_n(&st.dceModesetEvents, __ATOMIC_RELAXED)));
+                    if (!s1Ok) {
+                        snprintf(st.phase4Diag, sizeof(st.phase4Diag),
+                                 "STEP1A_INCOMPLETE dma=%u notif=%u(0x%x) armW%u=0x%x mask=0x%x msEv=%u",
+                                 s1DmaDone ? 1U : 0U, s1NotifDone ? 1U : 0U, coreNotifW0, hwW1, s1ArmW1,
+                                 activeHwWinMask,
+                                 static_cast<unsigned>(__atomic_load_n(&st.dceModesetEvents, __ATOMIC_RELAXED)));
+                        IOLog("orin-disp: Phase4 Core Step1A incomplete (%s) -> keeping win0 single-layer\n",
+                              st.phase4Diag);
+                        dumpDceAndFeDiag(st, "phase4_step1a_fail");
+                        mlOk = false;
+                    } else {
+                        // Allow 2 frames (~34 ms) for DCE R5's post-SV3 worker thread to program
+                        // Orin ISO-HUB IMP arbitration settings (nvkms-modeset.c:3835).
+                        for (uint32_t f = 0U; f < 34U; ++f) {
+                            IOSleep(1);
+                            pollDceRmEvents();
+                        }
+                        // Seed winImm[0]=(0,0) AFTER Step 1A has cleanly latched, then wait 1 frame.
+                        if (!st.winImmPb[0].encodeWinImmPointOut(0, 0, false /*interlockWithWin*/, true /*releaseElv*/)) {
+                            mlOk = false;
+                            mlFailStage = "winImm0Encode";
+                        } else {
+                            dmaCleanPoC(st.winImmPbVirt[0], st.winImmPb[0].sizeBytes);
+                            __asm__ volatile("dsb sy" ::: "memory");
+                            mmioWrite32(&st.dispMmio, udispWinImmAssy(hwW0) + kWinImmMethPut, st.winImmPb[0].putBytes);
+                            __asm__ volatile("dsb sy" ::: "memory");
+                            mlOk = waitDmaCaughtUp(udispWinImmAssy(hwW0), st.winImmPb[0].putBytes, 25000U);
+                            if (mlOk) {
+                                st.winImmSeeded[0] = true;
+                                st.winImmPointOut[0] = 0U;
+                                st.lastWinImmPut[0] = st.winImmPb[0].putBytes;
+                                IOSleep(18);
+                            } else {
+                                mlFailStage = "winImm0Wait";
+                            }
+                        }
+                    }
+                }
+
+                if (mlOk) {
+                    uint32_t hNotif = 0U, notifOff = 0U, notifSlot = 0U;
+                    allocNotifSlot(&hNotif, &notifOff, &notifSlot);
+                    const uint32_t hwW0Mask = (1U << hwW0);
+
+                    orin_dce::Nvc67eMultiWinConfig bootCfg = {};
+                    bootCfg.winIdx             = 0U;
+                    bootCfg.hCtxDmaIso         = kStage2BootCtxHandle;
+                    bootCfg.opaqueBlend        = true;
+                    bootCfg.params             = kWinFmtA8R8G8B8;
+                    bootCfg.surfWidth          = st.width;
+                    bootCfg.surfHeight         = st.height;
+                    bootCfg.sw                 = st.width;
+                    bootCfg.sh                 = st.height;
+                    bootCfg.dw                 = st.width;
+                    bootCfg.dh                 = st.height;
+                    bootCfg.pitch0Bytes        = static_cast<uint32_t>(st.bootFbStride);
+                    bootCfg.hIlutCtx           = kStage2IlutSdrCtxHandle;
+                    bootCfg.hNotifCtx          = hNotif;
+                    bootCfg.notifOffset16B     = notifOff;
+                    bootCfg.minPresentInterval = st.win0Mpi;
+                    bootCfg.nonTearing         = true;
+                    bootCfg.interlockWithCore  = true;
+                    bootCfg.winInterlockMask   = hwW0Mask; // Matches UpdateWindowC3 (nvkms-evo3.c:2880, 3113)
+                    bootCfg.supportsHvFlip     = st.supportsHvFlip;
+                    bootCfg.csc0Present        = st.winCaps[0].csc0Present;
+                    bootCfg.cscLutsPresent     = st.winCaps[0].cscLutsPresent;
+                    bootCfg.csc10Present       = st.winCaps[0].csc10Present;
+                    bootCfg.csc11Present       = st.winCaps[0].csc11Present;
+                    bootCfg.tmoPresent         = st.winCaps[0].tmoPresent;
+
+                    if (!orin_dce::encodeNvc67dCorePostcompOlut(st.corePb, dispIo, activeHead,
+                                                                kStage2OlutCtxHandle, hwW0Mask,
+                                                                0xFF000000U) ||
+                        !orin_dce::encodeNvc67eMultiLayerWindow(st.winPb[0], bootCfg)) {
+                        IOLog("orin-disp: Phase4 Step1B Core/win0 postcomp+ILUT encode failed\n");
+                        mlFailStage = "step1bEncode";
+                        mlOk = false;
+                    } else {
+                        dmaCleanPoC(st.corePbVirt, st.corePb.sizeBytes);
+                        dmaCleanPoC(st.winPbVirt[0], st.winPb[0].sizeBytes);
+                        __asm__ volatile("dsb sy" ::: "memory");
+                        // Kick Core PUT BEFORE Win0 PUT (exact nvEvoUpdateC3 kickoff order).
+                        mmioWrite32(&st.dispMmio, kUdispCoreAssy + kCoreMethPut, st.corePb.putBytes);
+                        mmioWrite32(&st.dispMmio, udispWinAssy(hwW0) + kWinMethPut, st.winPb[0].putBytes);
+                        __asm__ volatile("dsb sy" ::: "memory");
+
+                        const uint64_t s2Deadline = nowUs() + 60000ULL;
+                        bool coreDone = false;
+                        bool win0Done = false;
+                        bool actLatched = false;
+                        uint32_t lastNotifW0 = 0U;
+                        while (nowUs() < s2Deadline) {
+                            pollDceRmEvents();
+                            if (!coreDone && mmioRead32(&st.dispMmio, kUdispCoreAssy + kCoreMethGet) == st.corePb.putBytes) {
+                                coreDone = true;
+                            }
+                            if (!win0Done && mmioRead32(&st.dispMmio, udispWinAssy(hwW0) + kWinMethGet) == st.winPb[0].putBytes) {
+                                win0Done = true;
+                            }
+                            if (coreDone && win0Done) {
+                                if (hNotif == 0U) {
+                                    IOSleep(18);
+                                    actLatched = true;
+                                    break;
+                                }
+                                uint8_t *sp = st.win0NotifVirt + notifSlot * 64U;
+                                dmaCleanInvPoC(sp, 64U);
+                                lastNotifW0 = *reinterpret_cast<const volatile uint32_t *>(sp);
+                                if (((lastNotifW0 >> kNvDispNotifStatusShift) & kNvDispNotifStatusMask) != kNvDispNotifStatusNotBegun) {
+                                    actLatched = true;
+                                    break;
+                                }
+                            }
+                            IOSleep(1);
+                        }
+
+                        const uint32_t armW1      = mmioRead32(&st.dispMmio, kUdispCoreArmed + coreWinSetControl(hwW1));
+                        const uint32_t armOlut    = mmioRead32(&st.dispMmio, kUdispCoreArmed + coreHeadBase(activeHead) + kCoreHeadCtxDmaOlutOff);
+                        const uint32_t armW0Ilut  = mmioRead32(&st.dispMmio, udispWinArmed(hwW0) + kWinMethSetCtxDmaIlut);
+                        const uint32_t assyW0Ilut = mmioRead32(&st.dispMmio, udispWinAssy(hwW0) + kWinMethSetCtxDmaIlut);
+                        const uint32_t armW0Comp  = mmioRead32(&st.dispMmio, udispWinArmed(hwW0) + kWinMethSetCompControl);
+                        const bool win0ArmedOk    = (armW0Ilut == kStage2IlutSdrCtxHandle) &&
+                                                    ((armW0Comp & kWinCompBypassEnable) == 0U);
+                        st.win0Pb = st.winPb[0];
+                        if (coreDone && win0Done && (actLatched || win0ArmedOk) &&
+                            (armW1 & kCoreWinOwnerMask) == activeHead && armOlut == kStage2OlutCtxHandle && win0ArmedOk) {
+                            if (!actLatched) IOSleep(18);
+                            st.activeMaxLayers = numWins;
+                            st.multiLayerActive = true;
+                            st.stage2VblankImmReady = false; // Multi-layer/ILUT forbids BEGIN_MODE_IMMEDIATE
+                            st.winEnabled[0] = true;
+                            st.curWinCfg[0] = bootCfg;
+                            st.lastWinPut[0] = st.winPb[0].putBytes;
+                            st.lastPresentedPut = st.winPb[0].putBytes;
+                            st.lastPresentedCtx = kStage2BootCtxHandle;
+                            st.lastCorePut = st.corePb.putBytes;
+                            st.curDesktopBgArgb = 0xFF000000U;
+                            for (uint32_t w = 1U; w < kOverlayWindows; ++w) {
+                                st.winEnabled[w] = false;
+                            }
+                            __atomic_store_n(&orin_disp_active_max_layers, numWins, __ATOMIC_RELEASE);
+                            snprintf(st.phase4Diag, sizeof(st.phase4Diag),
+                                     "ACTIVE wins=%u(mask=0x%x) lat=%u armW%u=0x%x armOlut=0x%x armW0Ilut=0x%x comp=0x%x nw0=0x%x",
+                                     numWins, activeHwWinMask, actLatched ? 1U : 0U, hwW1, armW1, armOlut, armW0Ilut, armW0Comp, lastNotifW0);
+                            IOLog("orin-disp: Phase4 MULTI-LAYER ACTIVE wins=%u(mask=0x%x) slots=%u lutDma=0x%llx lat=%u armW%u=0x%x armOlut=0x%08x armW0Ilut=0x%08x comp=0x%x\n",
+                                  numWins, activeHwWinMask, kScanoutSlots, static_cast<unsigned long long>(lutDmaBase),
+                                  actLatched ? 1U : 0U, hwW1, armW1, armOlut, armW0Ilut, armW0Comp);
+                        } else {
+                            snprintf(st.phase4Diag, sizeof(st.phase4Diag),
+                                     "CORE_INCOMPLETE cd=%u wd=%u lat=%u mask=0x%x armW%u=0x%x armOlut=0x%x armW0Ilut=0x%x assyW0Ilut=0x%x comp=0x%x nw0=0x%x",
+                                     coreDone ? 1U : 0U, win0Done ? 1U : 0U, actLatched ? 1U : 0U, activeHwWinMask,
+                                     hwW1, armW1, armOlut, armW0Ilut, assyW0Ilut, armW0Comp, lastNotifW0);
+                            IOLog("orin-disp: Phase4 Core Step1B incomplete (%s) -> reverting win0 single-layer\n",
+                                  st.phase4Diag);
+                            dumpDceAndFeDiag(st, "phase4_step1b_fail");
+                            // Restore Core OLUT=0/OCSC0=0 non-interlocked before reverting win0 to BYPASS=1.
+                            if (st.corePb.ensureSpace(16U)) {
+                                const uint32_t ahBase = coreHeadBase(activeHead);
+                                st.corePb.push1(kCoreMethSetCtxDmaNotif, 0U);
+                                st.corePb.push1(kCoreMethSetNotifControl, 0U);
+                                st.corePb.push1(ahBase + kCoreHeadOcsc0ControlOff, 0U);
+                                st.corePb.push1(ahBase + kCoreHeadOlutControlOff, 0U);
+                                st.corePb.push1(ahBase + kCoreHeadCtxDmaOlutOff, 0U);
+                                st.corePb.push1(kCoreMethSetInterlockFlags, 0U);
+                                st.corePb.push1(kCoreMethSetWinInterlock, 0U);
+                                st.corePb.push1(kCoreMethUpdate, 1U);
+                                dmaCleanPoC(st.corePbVirt, st.corePb.sizeBytes);
+                                __asm__ volatile("dsb sy" ::: "memory");
+                                mmioWrite32(&st.dispMmio, kUdispCoreAssy + kCoreMethPut, st.corePb.putBytes);
+                                __asm__ volatile("dsb sy" ::: "memory");
+                                (void)waitDmaCaughtUp(kUdispCoreAssy, st.corePb.putBytes, 25000U);
+                            }
+                            st.win0AssySeeded = false;
+                            (void)stage2SubmitWin0Flip(st, kStage2BootCtxHandle, static_cast<uint32_t>(st.bootFbStride), true);
+                        }
+                    }
+                }
+            } else {
+                snprintf(st.phase4Diag, sizeof(st.phase4Diag),
+                         "FAIL stage=%s nw=%u rpc=0x%x smmu=%u",
+                         mlFailStage, numWins, st.lastMlRpcRes, st.stage2SmmuActive ? 1U : 0U);
+            }
+        } else {
+            snprintf(st.phase4Diag, sizeof(st.phase4Diag),
+                     "SKIP req=%u coreReady=%u corePb=%u",
+                     st.requestedMaxLayers, st.coreChannelReady ? 1U : 0U, st.corePbVirt ? 1U : 0U);
+        }
+
         st.stage2FlipActive = true;
-        __builtin_memset(&st.backendOps, 0, sizeof(st.backendOps));
-        st.backendOps.abiVersion   = native_dpu::kBackendAbiVersion;
-        st.backendOps.structSize   = static_cast<uint32_t>(sizeof(NativeDpuBackendOps));
-        st.backendOps.capabilities = native_dpu::kCapNoLegacyMdp |
-                                     native_dpu::kCapFastFlip |
-                                     (st.stage2CursorReady ? kOrinCapHwCursor : 0ULL);
-        st.backendOps.name         = "Tegra234-NVDisplay-Win0";
-        st.backendOps.context      = &st;
-        st.backendOps.start        = stage2BackendStart;
-        st.backendOps.stop         = stage2BackendStop;
-        st.backendOps.canScanout   = stage2BackendCanScanout;
-        st.backendOps.present      = stage2BackendPresent;
-        st.backendOps.pollLatched  = stage2BackendPollLatched;
-        st.backendOps.querySurfaceFences = stage2BackendQuerySurfaceFences;
-        stage2AssignMoveCursor(&st.backendOps, st.stage2CursorReady ? stage2MoveCursor : nullptr, 0);
-        const int rc = native_dpu_register_backend(&st.backendOps);
-        IOLog("orin-disp: Stage2 native_dpu_register_backend rc=%d caps=0x%llx smmu=%u curs=%u\n",
-              rc, static_cast<unsigned long long>(st.backendOps.capabilities),
+        orin_configure_dpu_backend_v2(&st, st.multiLayerActive, st.activeMaxLayers, st.stage2CursorReady);
+        gOrinDpuBackendOps.start              = stage2BackendStart;
+        gOrinDpuBackendOps.stop               = stage2BackendStop;
+        gOrinDpuBackendOps.canScanout         = stage2BackendCanScanout;
+        gOrinDpuBackendOps.present            = stage2BackendPresent;
+        gOrinDpuBackendOps.pollLatched        = stage2BackendPollLatched;
+        gOrinDpuBackendOps.querySurfaceFences = stage2BackendQuerySurfaceFences;
+        gOrinDpuBackendOps.presentWithBackground = st.multiLayerActive ? stage2BackendPresentWithBg : nullptr;
+        stage2AssignMoveCursor(&gOrinDpuBackendOps, st.stage2CursorReady ? stage2MoveCursor : nullptr, 0);
+        st.backendOps = gOrinDpuBackendOps;
+        const int rc = native_dpu_register_backend(&gOrinDpuBackendOps);
+        IOLog("orin-disp: Stage2 native_dpu_register_backend(ABI v%u) rc=%d caps=0x%llx maxLayers=%u slotMask=0x%x smmu=%u curs=%u\n",
+              gOrinDpuBackendOps.abiVersion, rc,
+              static_cast<unsigned long long>(gOrinDpuBackendOps.capabilities),
+              gOrinDpuBackendOps.defaultMaxLayers, gOrinDpuBackendOps.internalSlotMask,
               st.stage2SmmuActive ? 1U : 0U, st.stage2CursorReady ? 1U : 0U);
         if (rc != 0) st.stage2FlipActive = false;
     }
@@ -2415,7 +3793,8 @@ static bool startDceR5HardwareVblank(OrinDisplayState &st, uint32_t dceSs0) {
         return false;
     }
 
-    // Query static display info & active scanline across heads 0..1 to pick active head.
+    // Query static display info, run mandatory Tegra234 boot-time IMP init (kern_disp.c:478, 646-680),
+    // and fetch valid window-to-head assignment mask before any Core channel UPDATE triggers SV1.
     Nv2080DispStaticInfoParams staticInfo = {};
     txLen = buildGspRmControlRpc(rpcBuf, rpcCap, st.dceRmClient, st.dceRmSubdevice,
                                  kCtrlDispGetStaticInfo, &staticInfo, sizeof(staticInfo));
@@ -2424,6 +3803,35 @@ static bool startDceR5HardwareVblank(OrinDisplayState &st, uint32_t dceSs0) {
         __builtin_memcpy(&staticInfo, rpcBuf + sizeof(RpcMessageHeader) + sizeof(RpcGspRmControlHeader), sizeof(staticInfo));
         IOLog("orin-disp: DCE StaticInfo feHwSysCap=0x%08x winMask=0x%x heads=%u chns=%u\n",
               staticInfo.feHwSysCap, staticInfo.windowPresentMask, staticInfo.numHeads, staticInfo.numDispChannels);
+    }
+
+    {
+        Nv2080DispSetImpInitInfoParams impInfo = {};
+        impInfo.numDramChannels = kTegra234OrinDramChannels;
+        txLen = buildGspRmControlRpc(rpcBuf, rpcCap, st.dceRmClient, st.dceRmSubdevice,
+                                     kCtrlDispSetImpInitInfo, &impInfo, sizeof(impInfo));
+        const bool impOk = dceRmRpcSync(st, rpcBuf, txLen, rpcCap, &rxLen);
+        const uint32_t impRes = reinterpret_cast<const RpcMessageHeader *>(rpcBuf)->rpcResult;
+        IOLog("orin-disp: DCE SetImpInitInfo(dramCh=%u) ok=%u res=0x%x\n",
+              impInfo.numDramChannels, impOk ? 1U : 0U, impRes);
+        if (!impOk) {
+            dceDumpTraceLog(st, "imp_init_fail");
+        }
+    }
+
+    {
+        Nv0073GetValidHeadWinAssignParams winAssign = {};
+        txLen = buildGspRmControlRpc(rpcBuf, rpcCap, st.dceRmClient, st.dceRmDispCommon,
+                                     kCtrlDispGetValidHeadWinAssign, &winAssign, sizeof(winAssign));
+        if (dceRmRpcSync(st, rpcBuf, txLen, rpcCap, &rxLen) &&
+            rxLen >= sizeof(RpcMessageHeader) + sizeof(RpcGspRmControlHeader) + sizeof(winAssign)) {
+            __builtin_memcpy(&winAssign, rpcBuf + sizeof(RpcMessageHeader) + sizeof(RpcGspRmControlHeader), sizeof(winAssign));
+            __builtin_memcpy(st.validWinHeadMask, winAssign.windowHeadMask, sizeof(st.validWinHeadMask));
+            st.hasValidWinHeadMask = true;
+            IOLog("orin-disp: DCE ValidHeadWinAssign mask[0..5]=0x%02x/0x%02x/0x%02x/0x%02x/0x%02x/0x%02x\n",
+                  st.validWinHeadMask[0], st.validWinHeadMask[1], st.validWinHeadMask[2],
+                  st.validWinHeadMask[3], st.validWinHeadMask[4], st.validWinHeadMask[5]);
+        }
     }
 
     uint32_t activeHead = 0U;
@@ -2468,15 +3876,17 @@ static bool startDceR5HardwareVblank(OrinDisplayState &st, uint32_t dceSs0) {
                              sizeof(clReq) < (rxLen - sizeof(RpcMessageHeader) - sizeof(RpcGspRmControlHeader))
                                  ? sizeof(clReq)
                                  : (rxLen - sizeof(RpcMessageHeader) - sizeof(RpcGspRmControlHeader)));
-            uint32_t hasC670 = 0U, hasC67E = 0U, hasC67A = 0U;
+            uint32_t hasC670 = 0U, hasC67D = 0U, hasC67E = 0U, hasC67B = 0U, hasC67A = 0U;
             const uint32_t cnt = (clReq.numClasses <= 200U) ? clReq.numClasses : 200U;
             for (uint32_t i = 0U; i < cnt; ++i) {
-                if (clReq.classList[i] == kNvClassDispC670) hasC670 = 1U;
-                if (clReq.classList[i] == kNvClassWinC67E)  hasC67E = 1U;
-                if (clReq.classList[i] == kNvClassCursC67A) hasC67A = 1U;
+                if (clReq.classList[i] == kNvClassDispC670)   hasC670 = 1U;
+                if (clReq.classList[i] == kNvClassCoreC67D)   hasC67D = 1U;
+                if (clReq.classList[i] == kNvClassWinC67E)    hasC67E = 1U;
+                if (clReq.classList[i] == kNvClassWinImmC67B) hasC67B = 1U;
+                if (clReq.classList[i] == kNvClassCursC67A)   hasC67A = 1U;
             }
-            IOLog("orin-disp: DCE ClassList num=%u has(C670=%u C67E=%u C67A=%u)\n",
-                  clReq.numClasses, hasC670, hasC67E, hasC67A);
+            IOLog("orin-disp: DCE ClassList num=%u has(C670=%u C67D=%u C67E=%u C67B=%u C67A=%u)\n",
+                  clReq.numClasses, hasC670, hasC67D, hasC67E, hasC67B, hasC67A);
         }
     }
 
@@ -2574,6 +3984,16 @@ extern "C" void orin_display_probe(uint32_t width, uint32_t height,
     PE_parse_boot_argn("orin-hw-cursor", &cursorMode, sizeof(cursorMode));
     st.cursorMode = cursorMode;
 
+    unsigned dispLayers = 1U;
+    PE_parse_boot_argn("orin-disp-layers", &dispLayers, sizeof(dispLayers));
+    if (dispLayers < 1U) dispLayers = 1U;
+    if (dispLayers > kOverlayWindows) dispLayers = kOverlayWindows;
+    st.requestedMaxLayers = dispLayers;
+
+    unsigned pqMode = 1U;
+    PE_parse_boot_argn("orin-disp-pq", &pqMode, sizeof(pqMode));
+    st.pqIlutMode = pqMode;
+
     unsigned probeMask = kProbeAllSafe;
     PE_parse_boot_argn("orin-hw-vblank-probe", &probeMask, sizeof(probeMask));
 
@@ -2586,8 +4006,9 @@ extern "C" void orin_display_probe(uint32_t width, uint32_t height,
         return;
     }
 
-    IOLog("orin-disp: probe begin mode=%u always=%u flip=%u smmu=%u curs=%u probeMask=0x%x %ux%u@%uHz\n",
-          mode, st.dceAlwaysTrack ? 1U : 0U, st.flipMode, st.smmuMode, st.cursorMode, probeMask,
+    IOLog("orin-disp: probe begin mode=%u always=%u flip=%u smmu=%u layers=%u pq=%u curs=%u probeMask=0x%x %ux%u@%uHz\n",
+          mode, st.dceAlwaysTrack ? 1U : 0U, st.flipMode, st.smmuMode,
+          st.requestedMaxLayers, st.pqIlutMode, st.cursorMode, probeMask,
           st.width, st.height, st.hz);
 
     // Step 1: Read-only SMMU_ISO, SMMU_NISO0, and DCE HSP boot-complete inspection
@@ -2733,12 +4154,14 @@ extern "C" uint64_t orin_display_vblank_last_abs(void) {
     return __atomic_load_n(&orin_disp_vblank_last_abs, __ATOMIC_ACQUIRE);
 }
 
-// Stage 2 zero-copy scanout slot mapper:
+// Stage 2 / Phase 4 zero-copy scanout slot mapper (12 x 32 MiB slots):
 //   - When orin-disp-smmu=1 enabled smmu_iso Stage-1 translation, ALL slots map via 4 KiB
-//     L3 leaf tables at 0x80000000 + slot*0x01000000 (handles scattered 16K IOSurfaces).
+//     L3 leaf tables at 0x80000000 + slot*0x02000000 (handles scattered 16K IOSurfaces).
 //   - Otherwise (default bypass), contiguous <40-bit surfaces use the fast direct path at
 //     0xD0000000 | (slot<<20) with both dceRmClient and clientId=0 bound in DISP_INST_MEM;
 //     scattered surfaces return 0 cleanly for fallback.
+//   - Binds the slot ContextDMA across all active NVC67E windows win[0..activeMaxLayers-1]
+//     (dispChnNum = 1 + w) since NVDisplay hashes (hClient, hCtxDma, dispChnNum).
 extern "C" uint32_t orin_display_smmu_map(unsigned slot, const uint64_t *pages, unsigned count) {
     using namespace orin_disp_drv;
     using namespace orin_dce;
@@ -2749,6 +4172,7 @@ extern "C" uint32_t orin_display_smmu_map(unsigned slot, const uint64_t *pages, 
     const uint32_t ctxHandle = kStage2SlotCtxBase + slot;
     const uint32_t instOff   = kStage2SlotInstBase + slot * kDispCtxDmaStrideBytes;
     const uint64_t sizeBytes = static_cast<uint64_t>(count) * 4096ULL;
+    const uint32_t bindWins  = st.multiLayerActive ? st.activeMaxLayers : 1U;
 
     if (st.stage2SmmuActive && st.smmuL3Virt) {
         uint64_t *slotL3 = st.smmuL3Virt + static_cast<size_t>(slot) * kScanoutSlotMaxPages;
@@ -2771,8 +4195,10 @@ extern "C" uint32_t orin_display_smmu_map(unsigned slot, const uint64_t *pages, 
         if (!dispInstMemWriteCtxDma(st.dispInstVirt, instOff, iova, sizeBytes, false, false)) {
             return 0U;
         }
-        if (!stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, ctxHandle, instOff, kDispChnNumWin0)) {
-            return 0U;
+        for (uint32_t w = 0U; w < bindWins; ++w) {
+            if (!stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, ctxHandle, instOff, dispChnNumWin(st.winHwIdx[w]))) {
+                return 0U;
+            }
         }
         dmaCleanPoC(st.dispInstVirt, kDispInstMemBytes);
         st.scanoutSlots[slot] = {pages[0], sizeBytes, ctxHandle, instOff, true};
@@ -2800,8 +4226,10 @@ extern "C" uint32_t orin_display_smmu_map(unsigned slot, const uint64_t *pages, 
     if (!dispInstMemWriteCtxDma(st.dispInstVirt, instOff, basePa, sizeBytes, false, false)) {
         return 0U;
     }
-    if (!stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, ctxHandle, instOff, kDispChnNumWin0)) {
-        return 0U;
+    for (uint32_t w = 0U; w < bindWins; ++w) {
+        if (!stage2BindCtxDmaBothClients(st.dispInstVirt, st.dceRmClient, ctxHandle, instOff, dispChnNumWin(st.winHwIdx[w]))) {
+            return 0U;
+        }
     }
     dmaCleanPoC(st.dispInstVirt, kDispInstMemBytes);
     st.scanoutSlots[slot] = {basePa, sizeBytes, ctxHandle, instOff, true};
