@@ -25,6 +25,8 @@ extern "C" int uart_getc(void);
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" int proc_selfpid(void) __attribute__((weak_import));
+extern "C" void proc_selfname(char *buf, int size);
+extern "C" unsigned kauth_getuid(void);
 #if defined(ORIN_HAVE_AKS_IDENTITY_FILE) || defined(ORIN_HAVE_AKS_KEYBAG_FILE)
 extern "C" volatile dev_t native_owner_data_device __attribute__((weak_import));
 extern "C" volatile int native_owner_data_stage __attribute__((weak_import));
@@ -86,6 +88,23 @@ int native_aks_per_user_not_found(void) {
 #endif
         unsigned value = 0;
         if (PE_parse_boot_argn("aks-user-notfound", &value, sizeof(value))) {
+            mode = (value != 0u) ? 1 : 0;
+        }
+        cached = mode;
+    }
+    return cached;
+}
+
+int native_aks_per_user_enabled(void) {
+    static int cached = -2;
+    if (cached == -2) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        int mode = 1;
+#else
+        int mode = 0;
+#endif
+        unsigned value = 0;
+        if (PE_parse_boot_argn("aks-per-user", &value, sizeof(value))) {
             mode = (value != 0u) ? 1 : 0;
         }
         cached = mode;
@@ -312,6 +331,18 @@ void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_
     __atomic_store_n(&native_aks_last_in_count, scalar_in_count, __ATOMIC_RELAXED);
     __atomic_store_n(&native_aks_last_in0, scalar_in0, __ATOMIC_RELAXED);
     __atomic_store_n(&native_aks_last_result, result, __ATOMIC_RELAXED);
+}
+
+uint32_t native_aks_caller_uid(void) { return kauth_getuid(); }
+
+int native_aks_caller_is_lastatus(void) {
+    char name[32] = {};
+    proc_selfname(name, sizeof(name));
+    static const char wanted[] = "lastatus";
+    for (size_t i = 0; i < sizeof(wanted); ++i) {
+        if (name[i] != wanted[i]) return 0;
+    }
+    return 1;
 }
 
 static void native_keyevents_probe(void) {

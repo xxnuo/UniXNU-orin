@@ -131,11 +131,19 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
 
 volatile uint32_t native_ufs_dpu_state = 0;
 
+volatile uint32_t sheng_system_sleeping = 0;
+
 void sheng_display_standby_notify(bool off) {
     (void)off;
 }
 
-void sheng_display_standby_wait_awake(void) {}
+bool sheng_display_standby_mmio_ready(void) {
+    return true;
+}
+
+bool sheng_display_standby_wait_awake(void) {
+    return true;
+}
 
 void sheng_dpu_vblank_arm(bool enable) {
     orin_display_vblank_arm(enable);

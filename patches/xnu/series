@@ -12,7 +12,6 @@ os:patches/xnu-12377/macos-perf-strip-dev-overhead.patch
 os:patches/xnu-12377/macos-target-kernel.patch
 os:patches/xnu-12377/macos-darwin26-kpi.patch
 os:patches/xnu-12377/macos-owner-data-firmlinks.patch
-os:patches/xnu-12377/macos-shared-region-size.patch
 os:patches/xnu-12377/macos-verbose-text-console.patch
 soc:patches/xnu-12377/0012-console-mutable-ops-index.patch
 os:patches/xnu-12377/macos-user-address-space.patch
@@ -53,7 +52,6 @@ os:patches/xnu-12377/payload-radix-root-at-startup.patch
 os:patches/xnu-12377/cssha-digest-time.patch
 os:patches/xnu-12377/gpupool-device-pager-close.patch
 os:patches/xnu-12377/memwired-kc-segment-release.patch
-os:patches/xnu-12377/memwired-booter-size-accounting.patch
 os:patches/xnu-12377/memwired-cs-lazy-page-chunks.patch
 os:patches/xnu-12377/platform-error-name-address.patch
 os:patches/xnu-12377/window-outside-memory-adoption.patch
@@ -61,7 +59,6 @@ soc:patches/xnu-12377/0013-arm64-orin-60g-ram-vm-compressor.patch
 os:patches/xnu-12377/contig-search-report.patch
 os:patches/xnu-12377/kmem-alloc-failure-report.patch
 os:patches/xnu-12377/macos-4k-zone-va-budget.patch
-os:patches/xnu-12377/macos-swapin-io-priority.patch
 os:patches/xnu-12377/cshash-signed-text-revalidation.patch
 os:patches/xnu-12377/cshash-compressed-text-revalidation.patch
 os:patches/xnu-12377/cshash-timebase-fixup-revalidation.patch
@@ -70,7 +67,6 @@ os:patches/xnu-12377/macos-gpu-bundle-stale-dylib-cleanup.patch
 os:patches/xnu-12377/macos-gpu-bundles-sandbox-map.patch
 os:patches/xnu-12377/macos-vmm-present-proc-filter.patch
 os:patches/xnu-12377/macos-corebrightness-physical-blcontrol.patch
-os:patches/xnu-12377/host-vm-stats-count-ratelimit.patch
 os:patches/xnu-12377/xnuconfig-macos-pageout-balance.patch
 os:patches/xnu-12377/switch-dyld-shared-region-lazy-cow.patch
 os:patches/xnu-12377/switch-memorystatus-clean-warn.patch
@@ -84,7 +80,4 @@ os:patches/xnu-12377/macos-jetsam-swap-policy.patch
 os:patches/xnu-12377/macos-dyld-16k-image-alignment.patch
 os:patches/xnu-12377/macos-bt-h4-prestop-pac-guard.patch
 os:patches/xnu-12377/macos-materialize-library-apple.patch
-arch:../../../patches/xnu-12377/kqueue-wl-discover-only.patch
-arch:../../../patches/xnu-12377/jetsam-thread-wake-guard.patch
-arch:../../../patches/xnu-12377/rootvnode-union-refcount.patch
 device:patches/xnu-12377/orin-builtin-boot-args.patch

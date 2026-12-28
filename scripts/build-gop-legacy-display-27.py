@@ -420,8 +420,8 @@ extern "C" void orin_fb_maybe_start_dump(uint64_t litPixels, uint32_t width, uin
 
     nld_src = patch_once(
         nld_src,
-        '''        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {''',
-        '''        if(nativeFull && !gpuBypass && !b3a8 && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {''',
+        '''        if(nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {''',
+        '''        if(nativeFull && !bypassThisFrame && !b3a8 && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {''',
         'kickOnce skip b3a8 gpu offer',
     )
 
